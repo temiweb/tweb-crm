@@ -270,14 +270,41 @@ function orderAddOns(o) {
   return Array.isArray(a) ? a.filter(x => x && (Number(x.qty) > 0 || Number(x.total) > 0)) : [];
 }
 
+// Everything the delivery agent physically hands over: the product, its free
+// bonus (products.bonus_product × qty, from the product setting) and any paid
+// add-ons — same items merged, e.g. "2 × Car perfume (1 free + 1 add-on)".
+// Empty when there's nothing beyond the product itself (no list needed).
+function orderHandover(o, products = []) {
+  const units = Math.max(1, Number(o.qty) || 1);
+  const items = new Map();
+  const add = (name, qty, kind) => {
+    const key = (name || "").trim();
+    if (!key || !(qty > 0)) return;
+    const it = items.get(key) || { name: key, qty: 0, main: 0, free: 0, addon: 0 };
+    it.qty += qty; it[kind] += qty;
+    items.set(key, it);
+  };
+  add(o.product, units, "main");
+  const prod = products.find(p => p.name === o.product);
+  if (prod?.bonus_product && Number(prod.bonus_qty_per_unit) > 0) add(prod.bonus_product, Number(prod.bonus_qty_per_unit) * units, "free");
+  orderAddOns(o).forEach(a => add(a.name, Math.max(1, Math.round(Number(a.qty) || 1)), "addon"));
+  if (items.size <= 1 && ![...items.values()].some(i => i.free || i.addon)) return [];
+  return [...items.values()].map(i => {
+    const parts = [i.main && (i.free || i.addon) ? `${i.main} ordered` : null,
+      i.free ? `${i.free} free` : null, i.addon ? `${i.addon} add-on` : null].filter(Boolean);
+    const note = parts.length > 1 ? ` (${parts.join(" + ")})` : i.free && !i.main && !i.addon ? " (free)" : i.addon && !i.main && !i.free ? " (add-on)" : "";
+    return { ...i, text: `${i.qty} × ${i.name}${note}` };
+  });
+}
+
 // One order → clean WhatsApp-group payload for the clipboard
-function orderClipboard(o, cur) {
+function orderClipboard(o, cur, products = []) {
   const wa = cleanPhone(o.whatsapp);
   const stateLabel = o.country === "ghana" ? "Region" : "State";
-  const addOns = orderAddOns(o);
+  const handover = orderHandover(o, products);
   return [
     `NEW ORDER — ${o.product || ""} x${o.qty || 1}`,
-    ...addOns.map(a => `Add-on: ${a.name} x${a.qty || 1} (${cur}${Number(a.total || 0).toLocaleString()})`),
+    ...(handover.length ? ["Hand over:", ...handover.map(i => `• ${i.text}`)] : []),
     `Name: ${o.name || ""}`,
     `Phone: ${cleanPhone(o.phone)}`,
     wa && wa !== cleanPhone(o.phone) ? `WhatsApp: ${wa}` : null,
@@ -2070,7 +2097,7 @@ export default function InfinistoresCRM() {
   const getWALink = (o, statusOverride) => waLink(o.whatsapp || o.phone, fillTpl(templates[statusOverride || o.status] || templates.pending || "", o), o.country);
 
   const copyOrder = async (o) => {
-    try { await navigator.clipboard.writeText(orderClipboard(o, cur)); showToast("Order details copied", "success"); }
+    try { await navigator.clipboard.writeText(orderClipboard(o, cur, products)); showToast("Order details copied", "success"); }
     catch { showToast("Couldn't copy — please try again"); }
   };
 
@@ -3146,8 +3173,12 @@ export default function InfinistoresCRM() {
             {[{ l: "Customer", v: o.name }, { l: "Phone", v: cleanPhone(o.phone) }, { l: "WhatsApp", v: cleanPhone(o.whatsapp || o.phone) }, { l: country === "ghana" ? "Region" : "State", v: o.state }].map(f => <div key={f.l}><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>{f.l}</div><div style={{ fontWeight: 600, fontSize: "14px" }}>{f.v}</div></div>)}
             <div style={{ gridColumn: "1/-1" }}><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Address</div><div style={{ fontSize: "13px" }}>{o.address}</div></div>
             <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Product</div><div style={{ fontWeight: 700 }}>{o.product} — {o.pack_name} (×{o.qty})</div>
-              {orderAddOns(o).map((a, i) => <div key={i} style={{ fontSize: "12px", fontWeight: 600, color: T.accent }}>+ {a.name} ×{a.qty || 1} ({cur}{Number(a.total || 0).toLocaleString()})</div>)}
+              {orderAddOns(o).map((a, i) => <div key={i} style={{ fontSize: "12px", fontWeight: 600, color: T.accent }}>+ {a.name} ×{a.qty || 1} add-on ({cur}{Number(a.total || 0).toLocaleString()})</div>)}
             </div>
+            {orderHandover(o, products).length > 0 && <div style={{ gridColumn: "1/-1", background: T.accentLight, borderRadius: T.rs, padding: "9px 12px" }}>
+              <div style={{ fontSize: "10px", color: T.accent, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>Hand over to customer</div>
+              {orderHandover(o, products).map(i => <div key={i.name} style={{ fontSize: "13px", fontWeight: 600 }}>• {i.text}</div>)}
+            </div>}
             <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Price{orderAddOns(o).length ? " (incl. add-ons)" : ""}</div><div className="cx-num" style={{ fontWeight: 800, fontSize: "16px" }}>{cur}{(o.price || 0).toLocaleString()}</div></div>
             {cAgents.length > 0 && <div style={{ gridColumn: "1/-1" }}><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>Stock in {o.state || "state"}</div><StockBadge signal={stockSignal(o)} /></div>}
             {(deliveryDateOf(o) || o.delivery_pref) && <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Delivery date</div><div style={{ fontWeight: 600, fontSize: "13px" }}>{fmtDate(deliveryDateOf(o)) || o.delivery_pref}</div></div>}
