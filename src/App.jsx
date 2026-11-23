@@ -273,8 +273,7 @@ function orderAddOns(o) {
 // Everything the delivery agent physically hands over: the product, its free
 // bonus (products.bonus_product × qty, from the product setting) and any paid
 // add-ons — same items merged, e.g. "2 × Car perfume (1 free + 1 add-on)".
-// Empty when there's nothing beyond the product itself (no list needed).
-function orderHandover(o, products = []) {
+function orderItems(o, products = []) {
   const units = Math.max(1, Number(o.qty) || 1);
   const items = new Map();
   const add = (name, qty, kind) => {
@@ -288,7 +287,6 @@ function orderHandover(o, products = []) {
   const prod = products.find(p => p.name === o.product);
   if (prod?.bonus_product && Number(prod.bonus_qty_per_unit) > 0) add(prod.bonus_product, Number(prod.bonus_qty_per_unit) * units, "free");
   orderAddOns(o).forEach(a => add(a.name, Math.max(1, Math.round(Number(a.qty) || 1)), "addon"));
-  if (items.size <= 1 && ![...items.values()].some(i => i.free || i.addon)) return [];
   return [...items.values()].map(i => {
     const parts = [i.main && (i.free || i.addon) ? `${i.main} ordered` : null,
       i.free ? `${i.free} free` : null, i.addon ? `${i.addon} add-on` : null].filter(Boolean);
@@ -301,10 +299,10 @@ function orderHandover(o, products = []) {
 function orderClipboard(o, cur, products = []) {
   const wa = cleanPhone(o.whatsapp);
   const stateLabel = o.country === "ghana" ? "Region" : "State";
-  const handover = orderHandover(o, products);
+  const items = orderItems(o, products);
   return [
     `NEW ORDER — ${o.product || ""} x${o.qty || 1}`,
-    ...(handover.length ? ["Hand over:", ...handover.map(i => `• ${i.text}`)] : []),
+    ...(items.length ? [items.length === 1 ? "Product:" : "Products:", ...items.map(i => `• ${i.text}`)] : []),
     `Name: ${o.name || ""}`,
     `Phone: ${cleanPhone(o.phone)}`,
     wa && wa !== cleanPhone(o.phone) ? `WhatsApp: ${wa}` : null,
@@ -3175,10 +3173,10 @@ export default function InfinistoresCRM() {
             <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Product</div><div style={{ fontWeight: 700 }}>{o.product} — {o.pack_name} (×{o.qty})</div>
               {orderAddOns(o).map((a, i) => <div key={i} style={{ fontSize: "12px", fontWeight: 600, color: T.accent }}>+ {a.name} ×{a.qty || 1} add-on ({cur}{Number(a.total || 0).toLocaleString()})</div>)}
             </div>
-            {orderHandover(o, products).length > 0 && <div style={{ gridColumn: "1/-1", background: T.accentLight, borderRadius: T.rs, padding: "9px 12px" }}>
-              <div style={{ fontSize: "10px", color: T.accent, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>Hand over to customer</div>
-              {orderHandover(o, products).map(i => <div key={i.name} style={{ fontSize: "13px", fontWeight: 600 }}>• {i.text}</div>)}
-            </div>}
+            {(() => { const items = orderItems(o, products); return items.length > 0 && <div style={{ gridColumn: "1/-1", background: T.accentLight, borderRadius: T.rs, padding: "9px 12px" }}>
+              <div style={{ fontSize: "10px", color: T.accent, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>{items.length === 1 ? "Product" : "Products"}</div>
+              {items.map(i => <div key={i.name} style={{ fontSize: "13px", fontWeight: 600 }}>• {i.text}</div>)}
+            </div>; })()}
             <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Price{orderAddOns(o).length ? " (incl. add-ons)" : ""}</div><div className="cx-num" style={{ fontWeight: 800, fontSize: "16px" }}>{cur}{(o.price || 0).toLocaleString()}</div></div>
             {cAgents.length > 0 && <div style={{ gridColumn: "1/-1" }}><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>Stock in {o.state || "state"}</div><StockBadge signal={stockSignal(o)} /></div>}
             {(deliveryDateOf(o) || o.delivery_pref) && <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Delivery date</div><div style={{ fontWeight: 600, fontSize: "13px" }}>{fmtDate(deliveryDateOf(o)) || o.delivery_pref}</div></div>}
