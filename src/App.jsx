@@ -1064,6 +1064,10 @@ export default function InfinistoresCRM() {
   const [remitF, setRemitF] = useState(false);       // orders list: unremitted only
   const [showRemit, setShowRemit] = useState(false); // unremitted panel: per-agent rows
   const [invTab, setInvTab] = useState("products");
+  // Agent stock view: chosen products (empty = all), remembered on this device.
+  const [agentStockSel, setAgentStockSel] = useState(() => { try { const v = JSON.parse(localStorage.getItem("inf-agent-stock-products")); return Array.isArray(v) ? v : []; } catch { return []; } });
+  const [agentStockQ, setAgentStockQ] = useState("");
+  const [agentStockHideEmpty, setAgentStockHideEmpty] = useState(false);
   const [ghanaTab, setGhanaTab] = useState("review");
   const [ghSel, setGhSel] = useState(new Set());   // selected Ghana orders for bulk approve
   const [ghDraft, setGhDraft] = useState({});      // per-order inline edits { [orderId]: {location, region, quantity, ...} }
@@ -1397,6 +1401,7 @@ export default function InfinistoresCRM() {
     return () => { document.body.style.overflow = prev; window.removeEventListener("keydown", onKey); };
   }, [navOpen]);
   useEffect(() => { if (!isMobile) setNavOpen(false); }, [isMobile]);
+  useEffect(() => { try { localStorage.setItem("inf-agent-stock-products", JSON.stringify(agentStockSel)); } catch { /* storage unavailable: just don't remember */ } }, [agentStockSel]);
 
   // This is deliberately separate from the CRM's 90-second operational poll:
   // it returns one aggregate JSON payload only while Analytics is open.
@@ -2477,14 +2482,54 @@ export default function InfinistoresCRM() {
       )}
 
       {invTab === "agent" && (cAgents.length === 0 ? <Card className="cx-empty"><Truck size={40} /><div className="cx-section-t" style={{ color: T.text }}>No agents yet</div></Card> :
-        <div style={{ display: "grid", gap: "10px" }}>{products.map(p => (
-          <Card key={p.id} style={{ padding: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}><span style={{ fontWeight: 700, fontFamily: T.fd, fontSize: "15px" }}>{p.name}</span><span className="cx-num" style={{ fontWeight: 800, fontSize: "18px", color: withAgents(p.name) ? T.accent : T.textLight }}>{withAgents(p.name)} <span style={{ fontSize: "12px", color: T.textMuted, fontWeight: 600 }}>with agents</span></span></div>
-            {cAgents.map(a => { const q = inventory.find(i => i.agent_id === a.id && i.product_name === p.name)?.qty || 0; return (
-              <div key={a.id} className="cx-list-row" style={{ padding: "7px 0", fontSize: "13px" }}><span style={{ color: T.textMuted }}>{a.name}</span><span className="cx-num" title={q < 0 ? "Recorded stock is below zero: this agent gave out more than the CRM shows they had. Correct it with a waybill." : undefined} style={{ fontWeight: 700, color: q <= 5 && q !== 0 ? T.danger : q === 0 ? T.textLight : T.text }}>{q}{q > 0 && q <= 5 && " ⚠"}{q < 0 && <span style={{ fontSize: "10px", marginLeft: "4px" }}>short</span>}</span></div>
-            ); })}
-          </Card>
-        ))}</div>
+        (() => {
+          // Agents × products matrix: pick the products to compare side by side.
+          const names = new Set(products.map(p => p.name));
+          const chosen = agentStockSel.filter(n => names.has(n));
+          const cols = chosen.length ? products.filter(p => chosen.includes(p.name)) : products;
+          const toggle = n => setAgentStockSel(sel => { const s = sel.filter(x => names.has(x)); return s.includes(n) ? s.filter(x => x !== n) : [...s, n]; });
+          const qtyOf = {};
+          inventory.forEach(i => { qtyOf[`${i.agent_id}|${i.product_name}`] = Number(i.qty) || 0; });
+          const q = (a, p) => qtyOf[`${a.id}|${p.name}`] || 0;
+          const term = agentStockQ.trim().toLowerCase();
+          const rows = cAgents
+            .filter(a => !term || a.name.toLowerCase().includes(term) || (a.states || []).some(s => s.toLowerCase().includes(term)))
+            .filter(a => !agentStockHideEmpty || cols.some(p => q(a, p) !== 0));
+          const chip = on => ({ fontSize: "12px", fontWeight: 600, padding: "5px 11px", borderRadius: "20px", cursor: "pointer", fontFamily: T.f,
+            border: `1.5px solid ${on ? T.accent : T.border}`, background: on ? T.accentLight : T.surface, color: on ? T.accent : T.text });
+          const cell = v => <span className="cx-num" title={v < 0 ? "Recorded stock is below zero: this agent gave out more than the CRM shows they had. Correct it with a waybill." : undefined}
+            style={{ fontWeight: 700, color: v <= 5 && v !== 0 ? T.danger : v === 0 ? T.textLight : T.text }}>{v}{v > 0 && v <= 5 && " ⚠"}{v < 0 && <span style={{ fontSize: "10px", marginLeft: "4px" }}>short</span>}</span>;
+          // Frozen first column (for side-scrolling on phones). Browsers drop
+          // collapsed borders on sticky cells, so draw the row divider as a shadow.
+          const sticky = { position: "sticky", left: 0, background: T.surface, zIndex: 1, boxShadow: "inset 0 -1px 0 var(--line-2)" };
+          return <>
+            <Card style={{ padding: "12px 14px", marginBottom: "10px" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", marginBottom: "10px" }}>
+                <span style={{ fontSize: "11px", fontWeight: 700, color: T.textMuted, textTransform: "uppercase", marginRight: "2px" }}>Show</span>
+                <button style={chip(!chosen.length)} onClick={() => setAgentStockSel([])}>All products</button>
+                {products.map(p => <button key={p.id} style={chip(chosen.includes(p.name))} onClick={() => toggle(p.name)} aria-pressed={chosen.includes(p.name)}>{p.name}</button>)}
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                <div className="cx-searchbar" style={{ flex: "1 1 200px", maxWidth: "320px" }}><Search size={15} /><input placeholder="Filter agents or states…" value={agentStockQ} onChange={e => setAgentStockQ(e.target.value)} /></div>
+                <button style={chip(agentStockHideEmpty)} onClick={() => setAgentStockHideEmpty(v => !v)} aria-pressed={agentStockHideEmpty}>Hide agents with none</button>
+              </div>
+            </Card>
+            <Card style={{ overflow: "hidden" }}><div style={{ overflowX: "auto" }}><table className="cx-table">
+              <thead><tr><th style={{ ...sticky, zIndex: 2, minWidth: "140px", boxShadow: "inset 0 -1px 0 var(--line)" }}>Agent</th>{cols.map(p => <th key={p.id} className="r" style={{ whiteSpace: "nowrap" }}>{p.name}</th>)}</tr></thead>
+              <tbody>
+                {rows.length === 0 && <tr><td colSpan={cols.length + 1} style={{ color: T.textMuted, textAlign: "center", padding: "20px" }}>No agents match.</td></tr>}
+                {rows.map(a => <tr key={a.id}>
+                  <td style={sticky}><div style={{ fontWeight: 600 }}>{a.name}</div>{(a.states || []).length > 0 && <div style={{ fontSize: "11px", color: T.textMuted }}>{a.states.join(", ")}</div>}</td>
+                  {cols.map(p => <td key={p.id} className="r">{cell(q(a, p))}</td>)}
+                </tr>)}
+              </tbody>
+              <tfoot><tr style={{ background: T.surfaceAlt }}>
+                <td style={{ ...sticky, background: T.surfaceAlt, fontWeight: 700 }}>{term || agentStockHideEmpty ? "Shown agents" : "All agents"}</td>
+                {cols.map(p => { const t = rows.reduce((s, a) => s + q(a, p), 0); return <td key={p.id} className="r cx-num" style={{ fontWeight: 800, color: t ? T.accent : T.textLight }}>{t}</td>; })}
+              </tr></tfoot>
+            </table></div></Card>
+          </>;
+        })()
       )}
 
       {invTab === "waybills" && (waybills.length === 0 ? <Card className="cx-empty"><Truck size={40} /><div className="cx-section-t" style={{ color: T.text }}>No waybills yet</div><p style={{ marginTop: "4px" }}>Dispatch warehouse stock to an agent; mark it delivered to move it into their stock.</p></Card> :
