@@ -270,11 +270,30 @@ function orderAddOns(o) {
   return Array.isArray(a) ? a.filter(x => x && (Number(x.qty) > 0 || Number(x.total) > 0)) : [];
 }
 
+// Partial delivery: recompute add_ons / addon_total for what was ACTUALLY
+// delivered. `ordered` is the saved list (the ceiling), `current` the list being
+// edited; `name` is set to `qty` delivered. Each total is re-priced at its
+// ordered per-unit price; 0 delivered drops the entry; none left → nulls (the
+// same "no add-ons" shape the intake writes). Names are kept exactly.
+function addOnsDelivered(ordered, current, name, qty) {
+  const delivered = ordered.map(a => {
+    const n = a.name === name ? qty : (current.find(c => c.name === a.name)?.qty ?? 0);
+    const q = Math.max(0, Math.min(Math.round(Number(n) || 0), Math.round(Number(a.qty) || 0)));
+    const unit = Number(a.total || 0) / Math.max(1, Number(a.qty) || 1);
+    return q > 0 ? { name: a.name, qty: q, total: Math.round(unit * q) } : null;
+  }).filter(Boolean);
+  return delivered.length
+    ? { add_ons: delivered, addon_total: delivered.reduce((s, a) => s + a.total, 0) }
+    : { add_ons: null, addon_total: null };
+}
+
 // Everything the delivery agent physically hands over: the product, its free
 // bonus (products.bonus_product × qty, from the product setting) and any paid
 // add-ons — same items merged, e.g. "2 × Car perfume (1 free + 1 add-on)".
 function orderItems(o, products = []) {
-  const units = Math.max(1, Number(o.qty) || 1);
+  // Once delivered, show what was actually delivered (same rule as the stock
+  // ledger: delivered qty, falling back to the ordered qty when blank).
+  const units = Math.max(1, (o.status === "delivered" && Number(o.actual_qty_delivered)) || Number(o.qty) || 1);
   const items = new Map();
   const add = (name, qty, kind) => {
     const key = (name || "").trim();
@@ -3174,7 +3193,7 @@ export default function InfinistoresCRM() {
               {orderAddOns(o).map((a, i) => <div key={i} style={{ fontSize: "12px", fontWeight: 600, color: T.accent }}>+ {a.name} ×{a.qty || 1} add-on ({cur}{Number(a.total || 0).toLocaleString()})</div>)}
             </div>
             {(() => { const items = orderItems(o, products); return items.length > 0 && <div style={{ gridColumn: "1/-1", background: T.accentLight, borderRadius: T.rs, padding: "9px 12px" }}>
-              <div style={{ fontSize: "10px", color: T.accent, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>{items.length === 1 ? "Product" : "Products"}</div>
+              <div style={{ fontSize: "10px", color: T.accent, textTransform: "uppercase", fontWeight: 700, marginBottom: "3px" }}>{o.status === "delivered" ? "Delivered" : items.length === 1 ? "Product" : "Products"}</div>
               {items.map(i => <div key={i.name} style={{ fontSize: "13px", fontWeight: 600 }}>• {i.text}</div>)}
             </div>; })()}
             <div><div style={{ fontSize: "10px", color: T.textMuted, textTransform: "uppercase", fontWeight: 700 }}>Price{orderAddOns(o).length ? " (incl. add-ons)" : ""}</div><div className="cx-num" style={{ fontWeight: 800, fontSize: "16px" }}>{cur}{(o.price || 0).toLocaleString()}</div></div>
@@ -3218,6 +3237,28 @@ export default function InfinistoresCRM() {
           <Inp label={`Price (${cur})`} type="number" disabled={isCaller} value={editOrder.price} onChange={e => setEditOrder(p => ({ ...p, price: +e.target.value || 0 }))} />
           <Inp label="Qty delivered" type="number" value={editOrder.actual_qty_delivered} onChange={e => setEditOrder(p => ({ ...p, actual_qty_delivered: +e.target.value || 0 }))} />
           <Inp label={`Collected (${cur})`} type="number" value={editOrder.actual_price_collected} onChange={e => setEditOrder(p => ({ ...p, actual_price_collected: +e.target.value || 0 }))} />
+          {(() => {
+            // Add-ons delivered: ceiling = the saved order's add-ons.
+            const ordered = orderAddOns(orders.find(x => x.id === editOrder.id) || editOrder);
+            if (!ordered.length) return null;
+            const current = orderAddOns(editOrder);
+            const partial = editOrder.status === "delivered" && (
+              (Number(editOrder.actual_qty_delivered) || Number(editOrder.qty)) < Number(editOrder.qty) ||
+              Number(editOrder.actual_price_collected || 0) < Number(editOrder.price || 0));
+            return <div style={{ gridColumn: "1/-1", marginBottom: "10px", padding: "10px 12px", borderRadius: T.rs, background: partial ? T.warningBg : T.surfaceAlt, border: `1.5px solid ${partial ? "#fcd9a8" : T.border}` }}>
+              <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: partial ? T.warning : T.textMuted, marginBottom: "4px", textTransform: "uppercase" }}>Add-ons delivered</label>
+              {partial && <div style={{ fontSize: "12px", color: T.warning, marginBottom: "8px" }}>Only part of this order was delivered. How many add-ons did the customer actually receive?</div>}
+              {ordered.map(a => {
+                const got = current.find(c => c.name === a.name)?.qty ?? 0;
+                return <div key={a.name} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", marginBottom: "6px" }}>
+                  <span style={{ fontSize: "13px", fontWeight: 600 }}>{a.name} <span style={{ fontWeight: 400, color: T.textMuted, fontSize: "12px" }}>· ordered {a.qty} ({cur}{Number(a.total || 0).toLocaleString()})</span></span>
+                  <select aria-label={`${a.name} delivered`} value={got} onChange={e => { const n = +e.target.value; setEditOrder(p => ({ ...p, ...addOnsDelivered(ordered, orderAddOns(p), a.name, n) })); }} style={{ padding: "7px 10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", background: T.surface }}>
+                    {Array.from({ length: Math.max(0, Math.round(Number(a.qty) || 0)) + 1 }, (_, i) => <option key={i} value={i}>{i} delivered</option>)}
+                  </select>
+                </div>;
+              })}
+            </div>;
+          })()}
           <Inp label={`Delivery fee (${cur})`} type="number" disabled={isCaller} value={editOrder.delivery_fee} onChange={e => setEditOrder(p => ({ ...p, delivery_fee: +e.target.value || 0 }))} />
           <div style={{ marginBottom: "10px" }}><label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: T.textMuted, marginBottom: "4px", textTransform: "uppercase" }}>Agent</label>
             <select value={editOrder.agent_id || ""} onChange={e => { const a = agents.find(x => x.id === e.target.value); setEditOrder(p => ({ ...p, agent_id: e.target.value || null, agent_name: a?.name || "" })); }} style={{ width: "100%", padding: "10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", background: T.surfaceAlt }}>
