@@ -1,8 +1,9 @@
 // ============================================================
-// telegram-webhook — the owner's approvals for ad comments.
-// Receives button taps (and typed replies) from the "Ad comments" Telegram
-// group and carries them out on Facebook: public reply, private message,
-// hide, delete. Only the approver's Telegram account is obeyed.
+// telegram-webhook — the owner's approvals for ad comments and inbox replies.
+// Receives button taps (and typed replies) from the Telegram group and
+// carries them out on Facebook: public reply, private message, hide, delete
+// (comments) and Messenger replies (inbox, within Meta's 24-hour window).
+// Only the approver's Telegram account is obeyed.
 //
 // Deploy with "Verify JWT" OFF (Telegram calls it). Auth = the secret token
 // Telegram sends in X-Telegram-Bot-Api-Secret-Token (set by ?setup=).
@@ -13,7 +14,7 @@
 // Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (auto), META_SYSTEM_TOKEN,
 // TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_CHAT_ID (alerts).
 // Optional overrides: META_PAGE_ID, META_GRAPH_VERSION,
-// TELEGRAM_COMMENTS_CHAT_ID, TELEGRAM_APPROVER_ID.
+// TELEGRAM_COMMENTS_CHAT_ID, TELEGRAM_INBOX_CHAT_ID, TELEGRAM_APPROVER_ID.
 // ============================================================
 
 const env = (k: string, d = "") => (Deno.env.get(k) ?? d).trim() || d;
@@ -25,7 +26,9 @@ const GRAPH = `https://graph.facebook.com/${env("META_GRAPH_VERSION", "v23.0")}`
 const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_SECRET = env("TELEGRAM_WEBHOOK_SECRET");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
+const TG_INBOX_CHAT = env("TELEGRAM_INBOX_CHAT_ID", TG_COMMENTS_CHAT); // same group unless split
 const APPROVER = env("TELEGRAM_APPROVER_ID", "749675289");
+const enc = encodeURIComponent;
 
 const json = (s: number, o: unknown) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } });
 
@@ -141,6 +144,48 @@ function renderCard(c: any, confirmDelete = false): { text: string; reply_markup
   return { text, reply_markup: { inline_keyboard: rows } };
 }
 
+// ── Inbox card (KEEP IN SYNC with fb-comments-webhook/index.ts) ──
+const WINDOW_MS = 24 * 3600 * 1000; // Meta: replies allowed for 24h after the customer's last message
+const FB_INBOX = "https://business.facebook.com/latest/inbox/all";
+// deno-lint-ignore no-explicit-any
+function renderInboxCard(c: any, convo: any, thread: any[]): { text: string; reply_markup?: unknown } {
+  const closed = ["done", "superseded", "answered_elsewhere", "ignored"].includes(c.status) || !!c.skipped_at;
+  const flag = convo?.market === "ghana" ? "🇬🇭 " : convo?.market === "nigeria" ? "🇳🇬 " : "";
+  const left = convo?.last_customer_at ? WINDOW_MS - (Date.now() - new Date(convo.last_customer_at).getTime()) : 0;
+  const open = left > 0;
+  const L: string[] = [];
+  L.push(`${closed ? "☑️" : "🆕"} 📩 <b>Inbox</b> · ${flag}${esc(convo?.product || "Product not known yet")}${convo?.product && convo?.product_guessed ? " <i>(guessed)</i>" : ""}`);
+  L.push(`👤 ${esc(convo?.name || "Customer")} · ${ago(c.sent_at)}${closed ? "" : open ? ` · ⏰ ${Math.max(1, Math.floor(left / 3600000))}h left to reply` : " · ⏰ over 24h: reply from your Facebook inbox"}`);
+  L.push("", "<i>Chat so far:</i>");
+  for (const m of thread.slice(-8)) L.push(`${m.direction === "in" ? "👤" : "🏪"} ${esc(String(m.text || "").slice(0, 300))}`);
+  L.push("");
+  if (c.error) L.push(`⚠️ ${esc(c.error).slice(0, 300)}`);
+  if (c.category) L.push(`🤖 <i>${esc(String(c.category).replace(/_/g, " "))}</i> → <b>${c.draft_reply ? "Reply" : "No reply needed"}</b>`);
+  if (c.draft_reply) L.push(`<b>Reply:</b> ${esc(c.draft_reply)}`);
+  if (c.ai_reason) L.push(`<i>Why: ${esc(c.ai_reason)}</i>`);
+  const done: string[] = [];
+  if (c.replied_at) done.push(`✅ Sent${c.replied_edited ? " (your wording)" : ""}: "${esc(String(c.replied_text || "").slice(0, 300))}"`);
+  if (c.skipped_at) done.push("⏭ Skipped");
+  if (c.status === "superseded") done.push("↪️ They wrote again: see the newer card");
+  if (c.status === "answered_elsewhere") done.push("✅ Answered from your Facebook inbox");
+  if (done.length) L.push("", ...done);
+  if (!closed) L.push("", "<i>↩️ Reply to this message to send your own wording.</i>");
+  const text = L.join("\n").slice(0, 4000);
+  if (closed) return { text, reply_markup: { inline_keyboard: [] } };
+  const k = c.key;
+  const rows: { text: string; callback_data?: string; url?: string }[][] = [];
+  if (c.draft_reply && !c.replied_at && open) rows.push([{ text: "✅ Send reply", callback_data: `xs:${k}` }]);
+  rows.push([c.replied_at ? { text: "✔ Done", callback_data: `xd:${k}` } : { text: "⏭ Skip", callback_data: `xk:${k}` }, { text: "💬 Open inbox", url: FB_INBOX }]);
+  return { text, reply_markup: { inline_keyboard: rows } };
+}
+// The last 12 messages with a customer, oldest first.
+// deno-lint-ignore no-explicit-any
+async function loadThread(psid: string): Promise<any[]> {
+  const rows = await db(`social_messages?psid=eq.${enc(psid)}&select=direction,source,text,sent_at&order=sent_at.desc&limit=12`);
+  return (rows ?? []).reverse();
+}
+// ── end inbox card ──
+
 // ── Facebook actions ──
 // deno-lint-ignore no-explicit-any
 type Row = any;
@@ -184,12 +229,76 @@ async function refreshCard(c: Row, confirmDelete = false): Promise<void> {
   await tg("editMessageText", { chat_id: TG_COMMENTS_CHAT, message_id: c.telegram_message_id, parse_mode: "HTML", disable_web_page_preview: true, text: card.text, reply_markup: card.reply_markup });
 }
 
+// ── Inbox (Messenger) actions ──
+const patchMsg = (key: number, data: Record<string, unknown>) =>
+  db(`social_messages?key=eq.${key}`, { method: "PATCH", headers: { Prefer: "return=minimal" }, body: JSON.stringify(data) });
+async function loadMsg(key: number): Promise<Row | null> {
+  const rows = await db(`social_messages?key=eq.${key}&select=*`);
+  return rows?.[0] ?? null;
+}
+async function loadConvo(psid: string): Promise<Row | null> {
+  const rows = await db(`social_conversations?psid=eq.${enc(psid)}&select=*`);
+  return rows?.[0] ?? null;
+}
+const INBOX_CLOSED = ["done", "superseded", "answered_elsewhere", "ignored"];
+async function sendInbox(m: Row, text: string, edited: boolean): Promise<void> {
+  const body = String(text ?? "").trim();
+  if (!body) throw new Error("There's no reply text to send.");
+  const convo = await loadConvo(m.psid);
+  const lastAt = convo?.last_customer_at ? new Date(convo.last_customer_at).getTime() : 0;
+  if (Date.now() - lastAt >= WINDOW_MS) throw new Error("It's over 24 hours since their last message, so Facebook won't let the bot reply. Reply from your Facebook inbox.");
+  // Claim first so a double tap can't send twice.
+  const claimed = await db(`social_messages?key=eq.${m.key}&replied_at=is.null`, {
+    method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ replied_at: new Date().toISOString() }),
+  });
+  if (!Array.isArray(claimed) || !claimed.length) return; // already sent
+  try {
+    const r = await graph(`${PAGE_ID}/messages`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient: { id: m.psid }, messaging_type: "RESPONSE", message: { text: body } }),
+    });
+    await db(`social_messages?on_conflict=mid`, { method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify([{ mid: r?.message_id ?? null, psid: m.psid, direction: "out", source: "agent", text: body, sent_at: new Date().toISOString() }]) });
+  } catch (e) { await patchMsg(m.key, { replied_at: null }); throw e; }
+  await patchMsg(m.key, { replied_text: body, replied_edited: edited, status: "done", error: null });
+}
+async function refreshInboxCard(m: Row): Promise<void> {
+  if (!m?.telegram_message_id) return;
+  const [convo, thread] = await Promise.all([loadConvo(m.psid), loadThread(m.psid)]);
+  const card = renderInboxCard(m, convo, thread);
+  await tg("editMessageText", { chat_id: TG_INBOX_CHAT, message_id: m.telegram_message_id, parse_mode: "HTML", disable_web_page_preview: true, text: card.text, reply_markup: card.reply_markup });
+}
+async function onInboxCallback(code: string, key: number, answer: (t: string, a?: boolean) => Promise<unknown>): Promise<void> {
+  const m = Number.isFinite(key) ? await loadMsg(key) : null;
+  if (!m) { await answer("This message isn't in the log any more.", true); return; }
+  try {
+    switch (code) {
+      case "xs":
+        if (INBOX_CLOSED.includes(m.status) && !m.replied_at) { await refreshInboxCard(m); await answer("This card is closed.", true); return; }
+        if (!m.draft_reply) throw new Error("There's no draft to send. Reply to the card with your own wording.");
+        await sendInbox(m, m.draft_reply, false);
+        break;
+      case "xk": await patchMsg(key, { skipped_at: new Date().toISOString(), status: "done" }); break;
+      case "xd": await patchMsg(key, { status: "done" }); break;
+      default: await answer("Unknown button."); return;
+    }
+    await refreshInboxCard(await loadMsg(key));
+    await answer("Done ✓");
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await patchMsg(key, { error: msg.slice(0, 500) }).catch(() => {});
+    await refreshInboxCard(await loadMsg(key)).catch(() => {});
+    await answer(msg.slice(0, 190), true);
+  }
+}
+
 // deno-lint-ignore no-explicit-any
 async function onCallback(q: any): Promise<void> {
   const answer = (text: string, show_alert = false) => tg("answerCallbackQuery", { callback_query_id: q.id, text, show_alert }).catch(() => {});
   if (String(q.from?.id) !== APPROVER) { await answer("Only the owner can approve these.", true); return; }
   const [code, keyStr] = String(q.data ?? "").split(":");
   const key = Number(keyStr);
+  if (code.startsWith("x")) { await onInboxCallback(code, key, answer); return; }
   let c = Number.isFinite(key) ? await loadByKey(key) : null;
   if (!c) { await answer("This comment isn't in the log any more.", true); return; }
   try {
@@ -222,13 +331,28 @@ async function onCallback(q: any): Promise<void> {
   }
 }
 
-// A typed reply to a card = the owner's own wording ("pm ..." = private).
+// A typed reply to a card = the owner's own wording.
+// Comment cards: "pm ..." = send privately. Inbox cards: it's sent to the customer.
 // deno-lint-ignore no-explicit-any
 async function onMessage(m: any): Promise<void> {
-  if (String(m.from?.id) !== APPROVER || String(m.chat?.id) !== TG_COMMENTS_CHAT) return;
+  const chat = String(m.chat?.id);
+  if (String(m.from?.id) !== APPROVER) return;
   const replyTo = m.reply_to_message?.message_id;
   const text = String(m.text ?? "").trim();
   if (!replyTo || !text) return;
+  const warn = (msg: string) => tg("sendMessage", { chat_id: chat, reply_to_message_id: m.message_id, text: `⚠️ Not sent: ${msg}` }).catch(() => {});
+  if (chat === TG_INBOX_CHAT) {
+    const [im] = await db(`social_messages?telegram_message_id=eq.${replyTo}&select=*`) ?? [];
+    if (im) {
+      try {
+        if (im.replied_at) throw new Error("A reply was already sent from this card. Reply from your Facebook inbox to send more.");
+        await sendInbox(im, text.replace(/^pm\b[:\s-]*/i, ""), true);
+        await refreshInboxCard(await loadMsg(im.key));
+      } catch (e) { await warn(e instanceof Error ? e.message : String(e)); }
+      return;
+    }
+  }
+  if (chat !== TG_COMMENTS_CHAT) return;
   const rows = await db(`social_comments?telegram_message_id=eq.${replyTo}&select=*`);
   const c = rows?.[0];
   if (!c) return;
