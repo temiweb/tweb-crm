@@ -228,9 +228,10 @@ function renderCard(c: any, confirmDelete = false): { text: string; reply_markup
 // deno-lint-ignore no-explicit-any
 async function resolveAdPost(postId: string): Promise<any> {
   const [row] = await db(`social_ad_posts?post_id=eq.${enc(postId)}&select=*`);
-  if (row) return row;
-  let adText = "";
-  try { adText = (await graph(`${postId}?fields=message`)).message ?? ""; } catch { /* some ad posts can't be read — fine */ }
+  if (row?.product) return row;
+  // Unknown so far (new post, or no fact sheet existed last time): try again.
+  let adText: string = row?.ad_text ?? "";
+  if (!adText) { try { adText = (await graph(`${postId}?fields=message`)).message ?? ""; } catch { /* some ad posts can't be read — fine */ } }
   const prods: { name: string }[] = await db(`products?select=name&ai_fact_sheet=not.is.null`);
   let product: string | null = prods.length === 1 ? prods[0].name : null;
   if (!product && prods.length > 1 && adText) {
@@ -240,6 +241,10 @@ async function resolveAdPost(postId: string): Promise<any> {
       const score = p.name.toLowerCase().split(/\W+/).filter(w => w.length >= 3 && text.includes(w)).length;
       if (score > best) { best = score; product = p.name; }
     }
+  }
+  if (row) {
+    if (product) await db(`social_ad_posts?post_id=eq.${enc(postId)}`, { method: "PATCH", headers: { Prefer: "return=minimal" }, body: JSON.stringify({ product, product_guessed: true, ad_text: adText.slice(0, 2000) }) });
+    return { ...row, product, product_guessed: true, ad_text: adText };
   }
   const rec = { post_id: postId, product, product_guessed: true, ad_text: adText.slice(0, 2000), enabled: true };
   await db(`social_ad_posts?on_conflict=post_id`, { method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=minimal" }, body: JSON.stringify([rec]) });
