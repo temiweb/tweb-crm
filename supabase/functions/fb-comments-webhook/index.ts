@@ -13,10 +13,11 @@
 //   POST                            webhook events
 //
 // Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (auto), META_APP_SECRET,
-// META_SYSTEM_TOKEN, META_VERIFY_TOKEN, ANTHROPIC_API_KEY, TELEGRAM_BOT_TOKEN,
-// TELEGRAM_CHAT_ID (alerts). Optional overrides: META_PAGE_ID,
-// META_GRAPH_VERSION, TELEGRAM_COMMENTS_CHAT_ID, AI_MODEL_ROUTINE,
-// AI_MODEL_SENSITIVE.
+// META_SYSTEM_TOKEN, META_VERIFY_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+// (alerts), and an AI key: GEMINI_API_KEY (Google) and/or ANTHROPIC_API_KEY
+// (Claude). With no AI key, comments still arrive as plain cards.
+// Optional overrides: AI_PROVIDER (gemini|anthropic), AI_MODEL_ROUTINE,
+// AI_MODEL_SENSITIVE, META_PAGE_ID, META_GRAPH_VERSION, TELEGRAM_COMMENTS_CHAT_ID.
 // ============================================================
 
 import Anthropic from "npm:@anthropic-ai/sdk";
@@ -33,8 +34,14 @@ const PAGE_ID = env("META_PAGE_ID", "972627239274788");
 const GRAPH = `https://graph.facebook.com/${env("META_GRAPH_VERSION", "v23.0")}`;
 const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
-const MODEL_ROUTINE = env("AI_MODEL_ROUTINE", "claude-haiku-5-5");
-const MODEL_SENSITIVE = env("AI_MODEL_SENSITIVE", "claude-sonnet-5-5");
+// AI provider: "gemini" (Google, GEMINI_API_KEY) or "anthropic" (Claude,
+// ANTHROPIC_API_KEY). Defaults to whichever key is set, Gemini first.
+const GEMINI_KEY = env("GEMINI_API_KEY");
+const ANTHROPIC_KEY = env("ANTHROPIC_API_KEY");
+const PROVIDER = env("AI_PROVIDER", GEMINI_KEY ? "gemini" : "anthropic").toLowerCase();
+const AI_KEY = PROVIDER === "gemini" ? GEMINI_KEY : ANTHROPIC_KEY;
+const MODEL_ROUTINE = env("AI_MODEL_ROUTINE", PROVIDER === "gemini" ? "gemini-3.5-flash-lite" : "claude-haiku-5-5");
+const MODEL_SENSITIVE = env("AI_MODEL_SENSITIVE", PROVIDER === "gemini" ? "gemini-3.8-flash" : "claude-sonnet-5-5");
 const SENSITIVE = new Set(["complaint", "scam_accusation"]);
 
 const json = (s: number, o: unknown) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } });
@@ -195,13 +202,12 @@ async function sameDayStates(product: string | null): Promise<string[]> {
   return [...states].sort();
 }
 
-// ── Claude ──
-// Created only when a key exists: without one the listener still runs and
-// sends plain cards (the owner replies by typing), instead of crashing.
-const AI_KEY = env("ANTHROPIC_API_KEY");
+// ── AI drafting ──
+// The Claude client is created only when used: without a key the listener
+// still runs and sends plain cards (the owner replies by typing).
 let anthropicClient: Anthropic | null = null;
-const anthropic = () => (anthropicClient ??= new Anthropic({ apiKey: AI_KEY }));
-const AI_OFF = "AI drafting is off until the Claude key (ANTHROPIC_API_KEY) is added. Reply to this card to answer it yourself, or use Hide / Delete.";
+const anthropic = () => (anthropicClient ??= new Anthropic({ apiKey: ANTHROPIC_KEY }));
+const AI_OFF = "AI drafting is off until an AI key (GEMINI_API_KEY or ANTHROPIC_API_KEY) is added. Reply to this card to answer it yourself, or use Hide / Delete.";
 
 const SYSTEM_PROMPT = `You draft responses to comments on Infinistores' Facebook ads in Nigeria. The owner approves every draft before anything is posted.
 
@@ -242,7 +248,38 @@ const SCHEMA = {
 };
 type Draft = { category: string; action: string; reply: string; private_message: string; reason: string };
 
-async function draft(model: string, input: string): Promise<Draft> {
+function parseDraft(text: string): Draft {
+  const d = JSON.parse(text) as Draft;
+  if (!ACTIONS.includes(d.action)) throw new Error(`Unexpected action from AI: ${d.action}`);
+  return d;
+}
+
+const draft = (model: string, input: string) => PROVIDER === "gemini" ? draftGemini(model, input) : draftClaude(model, input);
+
+// Gemini via Google's Interactions API (REST). store:false = Google doesn't
+// keep the conversation; on the paid tier prompts aren't used for training.
+async function draftGemini(model: string, input: string): Promise<Draft> {
+  const r = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "Api-Revision": "2026-05-20" },
+    body: JSON.stringify({
+      model, input, system_instruction: SYSTEM_PROMPT, store: false,
+      generation_config: { thinking_level: "low", max_output_tokens: 4000 },
+      response_format: { type: "text", mime_type: "application/json", schema: SCHEMA },
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Gemini ${r.status}: ${j?.error?.message ?? "request failed"}`);
+  if (j.status && j.status !== "completed") throw new Error(`Gemini returned an incomplete answer (${j.status}). Please reply manually.`);
+  // deno-lint-ignore no-explicit-any
+  const text = (j.steps ?? []).filter((s: any) => s.type === "model_output")
+    // deno-lint-ignore no-explicit-any
+    .flatMap((s: any) => s.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("");
+  if (!text) throw new Error("Gemini gave no answer (possibly blocked by its safety filter). Please reply manually.");
+  return parseDraft(text);
+}
+
+async function draftClaude(model: string, input: string): Promise<Draft> {
   const params = {
     model,
     max_tokens: 4000, // room for thinking plus the short JSON answer
@@ -257,9 +294,7 @@ async function draft(model: string, input: string): Promise<Draft> {
     : await anthropic().messages.create(params);
   if (res.stop_reason === "refusal") throw new Error("The AI declined to draft this one. Please reply manually.");
   const text = res.content.filter(b => b.type === "text").map(b => (b as { text: string }).text).join("");
-  const d = JSON.parse(text) as Draft;
-  if (!ACTIONS.includes(d.action)) throw new Error(`Unexpected action from AI: ${d.action}`);
-  return d;
+  return parseDraft(text);
 }
 
 function buildInput(o: {
