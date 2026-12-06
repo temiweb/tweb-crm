@@ -124,9 +124,12 @@ function renderCard(c: any, confirmDelete = false): { text: string; reply_markup
   const rows: { text: string; callback_data?: string; url?: string }[][] = [];
   const anyDone = c.replied_at || c.private_at || c.hidden_at;
   if (c.proposed_action && c.proposed_action !== "ignore" && !anyDone) rows.push([{ text: `✅ Approve: ${ACTION_LABEL[c.proposed_action] || c.proposed_action}`, callback_data: `ok:${k}` }]);
+  // "…only" buttons just when the suggestion does two things, so you can do one part.
   const r2 = [];
-  if (c.draft_reply && !c.replied_at) r2.push({ text: "📢 Reply only", callback_data: `rp:${k}` });
-  if (c.draft_private && !c.private_at) r2.push({ text: "💬 Private only", callback_data: `pm:${k}` });
+  if (["reply_and_private", "private_and_hide"].includes(c.proposed_action)) {
+    if (c.draft_reply && !c.replied_at) r2.push({ text: "📢 Reply only", callback_data: `rp:${k}` });
+    if (c.draft_private && !c.private_at) r2.push({ text: "💬 Private only", callback_data: `pm:${k}` });
+  }
   if (r2.length) rows.push(r2);
   const r3 = [];
   if (!c.hidden_at) r3.push({ text: "🙈 Hide", callback_data: `hd:${k}` });
