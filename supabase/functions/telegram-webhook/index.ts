@@ -99,7 +99,8 @@ function ago(iso: string | null): string {
 function renderCard(c: any, confirmDelete = false): { text: string; reply_markup?: unknown } {
   const closed = c.status === "done" || c.status === "ignored" || !!c.deleted_at || !!c.skipped_at;
   const L: string[] = [];
-  L.push(`${closed ? "☑️" : "🆕"} <b>Ad comment</b> · ${esc(c.product || "Unknown product")}${c.product_guessed ? " <i>(guessed)</i>" : ""}`);
+  const flag = c.market === "ghana" ? "🇬🇭 " : c.market === "nigeria" ? "🇳🇬 " : "";
+  L.push(`${closed ? "☑️" : "🆕"} 💬 <b>Ad comment</b> · ${flag}${esc(c.product || "Unknown product")}${c.product_guessed ? " <i>(guessed)</i>" : ""}`);
   L.push(`👤 ${esc(c.from_name || "Someone")} · ${ago(c.commented_at || c.received_at)}`);
   if (c.parent_message) L.push(`↪️ <i>replying to:</i> "${esc(String(c.parent_message).slice(0, 300))}"`);
   L.push(`💬 "${esc(String(c.message || "").slice(0, 1200))}"`);

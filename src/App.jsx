@@ -1026,6 +1026,7 @@ export default function InfinistoresCRM() {
   const [transfers, setTransfers] = useState([]);
   const [ghProducts, setGhProducts] = useState([]); // VDL catalogue mirror (read-only)
   const [ghStockOpen, setGhStockOpen] = useState({}); // code -> show in-flight state breakdown
+  const [editGhFacts, setEditGhFacts] = useState(null); // Ghana product whose AI fact sheet is open
   const [ghRows, setGhRows] = useState([]);
   const [ghTotal, setGhTotal] = useState(0);
   const [ghLoading, setGhLoading] = useState(false);
@@ -1927,6 +1928,14 @@ export default function InfinistoresCRM() {
       await sb.update("products", { id: product.id }, data);
       showToast(bonusProduct ? `Each ${product.name} now ships with ${perUnit} × ${bonusProduct}` : "Bonus removed", "success");
     } catch (err) { showToast(err.message); await refreshInventoryData(); }
+  };
+
+  const doSetGhFactSheet = async (product, text) => {
+    const ai_fact_sheet = text.trim() || null;
+    setGhProducts(prev => prev.map(p => p.code === product.code ? { ...p, ai_fact_sheet } : p));
+    setEditGhFacts(null);
+    try { await sb.update("gh_products", { code: product.code }, { ai_fact_sheet }); showToast("Fact sheet saved. The ad-comments AI uses it from the next comment.", "success"); }
+    catch (err) { showToast(err.message); }
   };
 
   const doSetFactSheet = async (product, text) => {
@@ -3187,7 +3196,12 @@ export default function InfinistoresCRM() {
               return (
               <Fragment key={p.code}>
               <tr>
-                <td style={{ fontWeight: 600 }}>{p.name}</td>
+                <td style={{ fontWeight: 600 }}>{p.name}
+                  {caps.products === "edit" && <div><button onClick={() => setEditGhFacts(p)} title="What the ad-comments AI may say about this product"
+                    style={{ marginTop: "4px", fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "20px", cursor: "pointer", fontFamily: T.f,
+                      border: `1px solid ${p.ai_fact_sheet ? T.accent : T.border}`, background: p.ai_fact_sheet ? T.accentLight : T.surface, color: p.ai_fact_sheet ? T.accent : T.textMuted }}>
+                    {p.ai_fact_sheet ? "✓ AI fact sheet" : "+ AI fact sheet"}</button></div>}
+                </td>
                 <td style={{ fontSize: "12px", color: T.textMuted }}>{p.code}</td>
                 <td className="r cx-num" style={{ color: avail === 0 ? T.textMuted : T.text }}>{avail.toLocaleString()}</td>
                 <td className="r">
@@ -3364,6 +3378,10 @@ export default function InfinistoresCRM() {
 
       <Modal open={showAddProduct} onClose={() => setShowAddProduct(false)} title="Add product">
         <ProductForm onSubmit={doAddProduct} />
+      </Modal>
+
+      <Modal open={!!editGhFacts} onClose={() => setEditGhFacts(null)} title={`AI fact sheet · ${editGhFacts?.name || ""} (Ghana)`}>
+        {editGhFacts && <FactSheetForm key={`gh-facts-${editGhFacts.code}`} product={editGhFacts} onSubmit={doSetGhFactSheet} />}
       </Modal>
 
       <Modal open={!!editProduct} onClose={() => setEditProduct(null)} title="Edit product">
