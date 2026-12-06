@@ -1038,6 +1038,7 @@ export default function InfinistoresCRM() {
   const [ghTo, setGhTo] = useState("");
   const [ghFilters, setGhFilters] = useState({ search: "", status: "", from: "", to: "" });
   const [ghRegions, setGhRegions] = useState([]);   // VDL's 17 regions (for the Held region fix)
+  const [aiSettings, setAiSettings] = useState(null); // ad-comments AI rules (migration 0029)
   const [staff, setStaff] = useState([]);
   const [templates, setTemplates] = useState({});
   const [loaded, setLoaded] = useState(false);
@@ -1179,6 +1180,7 @@ export default function InfinistoresCRM() {
         try { setStaff(await sb.query("staff", "order=created_at.asc") || []); } catch { /* staff table not present yet */ }
         try { setGhProducts(await sb.query("gh_products", "order=name.asc") || []); } catch { /* gh_products not present yet */ }
         try { setGhRegions(await sb.query("gh_regions", "order=name.asc") || []); } catch { /* gh_regions not present yet */ }
+        try { setAiSettings((await sb.query("ai_agent_settings", "id=eq.1"))?.[0] || null); } catch { /* not present yet, or not admin/manager */ }
       } else {
         // Incremental: only orders changed since the cursor (gte re-includes the
         // boundary row — harmless, merged by id — so no edit is ever missed).
@@ -1928,6 +1930,12 @@ export default function InfinistoresCRM() {
       await sb.update("products", { id: product.id }, data);
       showToast(bonusProduct ? `Each ${product.name} now ships with ${perUnit} × ${bonusProduct}` : "Bonus removed", "success");
     } catch (err) { showToast(err.message); await refreshInventoryData(); }
+  };
+
+  const doSaveAiSettings = async (data) => {
+    setAiSettings(prev => ({ ...(prev || {}), ...data }));
+    try { await sb.update("ai_agent_settings", { id: 1 }, { ...data, updated_at: new Date().toISOString() }); showToast("AI agent rules saved. They apply from the next comment.", "success"); }
+    catch (err) { showToast(err.message); }
   };
 
   const doSetGhFactSheet = async (product, text) => {
@@ -2913,8 +2921,9 @@ export default function InfinistoresCRM() {
   const TemplatesScreen = (
     <div>
       <div className="cx-head">
-        <div><h1 className="cx-h1">Messages</h1><div className="cx-sub">WhatsApp templates per status</div></div>
+        <div><h1 className="cx-h1">Messages</h1><div className="cx-sub">WhatsApp templates per status, and the rules for the ad-comments AI</div></div>
       </div>
+      {aiSettings && <AiAgentSettingsForm key={aiSettings.updated_at || "ai"} settings={aiSettings} onSave={doSaveAiSettings} />}
       <Card style={{ padding: "12px 16px", marginBottom: "12px", fontSize: "12px", color: T.textMuted }}><strong>Placeholders:</strong> {["{name}","{product}","{address}","{price}","{qty}","{state}","{agent}","{pack}","{phone}","{notes}"].map(p => <code key={p} style={{ marginLeft: "3px", color: T.accent, fontWeight: 700 }}>{p}</code>)}<div style={{ marginTop: "6px" }}>Tip: press <strong>Enter</strong> for a new line, and Enter twice for a blank line between paragraphs — WhatsApp keeps your spacing.</div></Card>
       <div style={{ display: "grid", gap: "10px" }}>{STATUSES.map(s => <TemplateEditor key={s.value} status={s} value={templates[s.value] || ""} onSave={doSaveTemplate} />)}</div>
     </div>
@@ -3600,6 +3609,27 @@ function AgentForm({ onSubmit, country, agent, knownStates = [] }) {
 function ProductForm({ onSubmit, product }) {
   const [n, sN] = useState(product?.name || "");
   return <div><Inp label="Product name" value={n} onChange={e => sN(e.target.value)} /><Btn onClick={() => { if (n.trim()) onSubmit(n.trim()); }} style={{ width: "100%", justifyContent: "center", marginTop: "4px" }}>{product ? "Save name" : "Add product"}</Btn></div>;
+}
+
+// Rules for the ad-comments AI that apply to every product (migration 0029).
+// Product facts stay in each product's fact sheet.
+function AiAgentSettingsForm({ settings, onSave }) {
+  const [f, setF] = useState({ instructions: settings.instructions || "", nigeria_terms: settings.nigeria_terms || "", ghana_terms: settings.ghana_terms || "" });
+  const dirty = ["instructions", "nigeria_terms", "ghana_terms"].some(k => f[k] !== (settings[k] || ""));
+  const area = (key, label, hint, rows) => <div style={{ marginBottom: "12px" }}>
+    <label style={fLbl}>{label}</label>
+    <div style={{ fontSize: "12px", color: T.textMuted, marginBottom: "6px" }}>{hint}</div>
+    <textarea value={f[key]} rows={rows} onChange={e => setF(p => ({ ...p, [key]: e.target.value }))}
+      style={{ width: "100%", padding: "10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", fontFamily: T.f, background: T.surfaceAlt, resize: "vertical", boxSizing: "border-box" }} />
+  </div>;
+  return <Card style={{ padding: "16px", marginBottom: "16px" }}>
+    <div style={{ fontWeight: 700, fontSize: "15px", marginBottom: "4px" }}>AI agent: ad comments</div>
+    <div style={{ fontSize: "12px", color: T.textMuted, marginBottom: "14px" }}>Rules for every product, in both countries. Prices, packages and landing pages stay in each product's AI fact sheet (Inventory → Products, or Ghana → Catalogue). Changes apply from the next comment.</div>
+    {area("instructions", "General instructions", "How the AI should behave, e.g. \"never post prices publicly\". These override its default style, but never its safety rules (no invented facts, no personal details).", 5)}
+    {area("nigeria_terms", "Nigeria terms", "Currency, delivery and payment for Nigerian ads. Same-day delivery (agents with stock) is added automatically.", 3)}
+    {area("ghana_terms", "Ghana terms", "Currency, delivery and payment for Ghana ads. An out-of-stock warning is added automatically.", 3)}
+    <Btn disabled={!dirty} onClick={() => onSave(f)} style={{ width: "100%", justifyContent: "center" }}>Save AI rules</Btn>
+  </Card>;
 }
 
 // What the ad-comments AI may say about this product (migration 0026). Prices,
