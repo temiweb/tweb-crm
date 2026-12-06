@@ -41,10 +41,13 @@ const GRAPH = `https://graph.facebook.com/${env("META_GRAPH_VERSION", "v23.0")}`
 const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
 const TG_INBOX_CHAT = env("TELEGRAM_INBOX_CHAT_ID", TG_COMMENTS_CHAT); // same group unless split
-// Wait for a pause before drafting, so "Hello" + "How much?" + "I'm in Kumasi" get one reply.
-// Both need Meta's pages_messaging approval (App Review); off until then.
+// Inbox replies (Send API to a customer's Messenger id) need Meta's
+// pages_messaging approval (App Review): off. Private replies to COMMENTS
+// work without it (confirmed live with a non-admin account): on unless
+// PRIVATE_MESSAGES=off.
 const INBOX_ON = env("INBOX_REPLIES", "off").toLowerCase() === "on";       // Messenger inbox cards
-const PRIVATE_ON = env("PRIVATE_MESSAGES", "off").toLowerCase() === "on";  // private replies to comments
+const PRIVATE_ON = env("PRIVATE_MESSAGES", "on").toLowerCase() !== "off";  // private replies to comments
+// Wait for a pause before drafting, so "Hello" + "How much?" + "I'm in Kumasi" get one reply.
 const INBOX_DEBOUNCE_MS = Number(env("INBOX_DEBOUNCE_MS", "20000"));
 const AUTO_REPLY_MS = 15000; // a Page message this soon after theirs = Meta's Instant reply
 // AI provider: "gemini" (Google, GEMINI_API_KEY) or "anthropic" (Claude,
@@ -446,8 +449,8 @@ Choose one action:
 - ignore: tagging friends, emojis only, or nothing that needs a response.
 Leave reply and/or private_message empty when the action doesn't use them. "reason" is one short sentence for the owner explaining your choice.`;
 
-// Without Meta's pages_messaging approval the Page can't send private
-// messages, so the AI must not plan on them (PRIVATE_MESSAGES=on once approved).
+// If private replies ever stop working (PRIVATE_MESSAGES=off), the AI must
+// not plan on them.
 const NO_PRIVATE_NOTE = `PRIVATE MESSAGES ARE NOT AVAILABLE (Facebook hasn't approved them for this Page). Never choose reply_and_private or private_and_hide, never offer or promise a private message or "DM", and always leave private_message empty. Instead:
 - Anything you'd otherwise send privately (for example prices, if the owner's instructions keep them out of public replies): reply publicly without it and point to the product's ORDER LINK, where everything is listed.
 - Complaints and scam accusations: a calm, brief public reply (mention pay on delivery where it helps) and say our team will sort it out.

@@ -27,8 +27,8 @@ const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_SECRET = env("TELEGRAM_WEBHOOK_SECRET");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
 const TG_INBOX_CHAT = env("TELEGRAM_INBOX_CHAT_ID", TG_COMMENTS_CHAT); // same group unless split
-// Needs Meta's pages_messaging approval (App Review); off until then. Keep in step with fb-comments-webhook.
-const PRIVATE_ON = env("PRIVATE_MESSAGES", "off").toLowerCase() === "on";
+// Private replies to comments: on unless PRIVATE_MESSAGES=off. Keep in step with fb-comments-webhook.
+const PRIVATE_ON = env("PRIVATE_MESSAGES", "on").toLowerCase() !== "off";
 const APPROVER = env("TELEGRAM_APPROVER_ID", "749675289");
 const enc = encodeURIComponent;
 
