@@ -196,7 +196,12 @@ async function sameDayStates(product: string | null): Promise<string[]> {
 }
 
 // ── Claude ──
-const anthropic = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+// Created only when a key exists: without one the listener still runs and
+// sends plain cards (the owner replies by typing), instead of crashing.
+const AI_KEY = env("ANTHROPIC_API_KEY");
+let anthropicClient: Anthropic | null = null;
+const anthropic = () => (anthropicClient ??= new Anthropic({ apiKey: AI_KEY }));
+const AI_OFF = "AI drafting is off until the Claude key (ANTHROPIC_API_KEY) is added. Reply to this card to answer it yourself, or use Hide / Delete.";
 
 const SYSTEM_PROMPT = `You draft responses to comments on Infinistores' Facebook ads in Nigeria. The owner approves every draft before anything is posted.
 
@@ -248,8 +253,8 @@ async function draft(model: string, input: string): Promise<Draft> {
   // Sonnet 5.5: opt into server-side refusal fallback (routes a declined
   // request to another model inside the same call).
   const res = model === "claude-sonnet-5-5"
-    ? await anthropic.beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" })
-    : await anthropic.messages.create(params);
+    ? await anthropic().beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" })
+    : await anthropic().messages.create(params);
   if (res.stop_reason === "refusal") throw new Error("The AI declined to draft this one. Please reply manually.");
   const text = res.content.filter(b => b.type === "text").map(b => (b as { text: string }).text).join("");
   const d = JSON.parse(text) as Draft;
@@ -287,6 +292,14 @@ async function processComment(c: any): Promise<void> {
     const ad = await resolveAdPost(c.post_id);
     const product: string | null = ad.product ?? null;
     if (ad.enabled === false) { await patchComment(c.key, { status: "ignored", product }); return; }
+    if (!AI_KEY) { // no Claude key yet: plain notification card, owner answers by hand
+      const update = { product, product_guessed: !!ad.product_guessed, status: "pending", error: AI_OFF };
+      await patchComment(c.key, update);
+      const card = renderCard({ ...c, ...update });
+      const sent = await tg("sendMessage", { chat_id: TG_COMMENTS_CHAT, parse_mode: "HTML", disable_web_page_preview: true, text: card.text, reply_markup: card.reply_markup });
+      await patchComment(c.key, { telegram_message_id: sent.message_id });
+      return;
+    }
     let parentMessage: string | null = null;
     if (c.parent_id && c.parent_id !== c.post_id) {
       try { parentMessage = (await graph(`${c.parent_id}?fields=message`)).message ?? null; } catch { /* optional context */ }
