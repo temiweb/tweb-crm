@@ -27,6 +27,8 @@ const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_SECRET = env("TELEGRAM_WEBHOOK_SECRET");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
 const TG_INBOX_CHAT = env("TELEGRAM_INBOX_CHAT_ID", TG_COMMENTS_CHAT); // same group unless split
+// Needs Meta's pages_messaging approval (App Review); off until then. Keep in step with fb-comments-webhook.
+const PRIVATE_ON = env("PRIVATE_MESSAGES", "off").toLowerCase() === "on";
 const APPROVER = env("TELEGRAM_APPROVER_ID", "749675289");
 const enc = encodeURIComponent;
 
@@ -130,7 +132,7 @@ function renderCard(c: any, confirmDelete = false): { text: string; reply_markup
   if (c.deleted_at) done.push("🗑 Deleted");
   if (c.skipped_at) done.push("⏭ Skipped");
   if (done.length) L.push("", ...done);
-  if (!closed) L.push("", "<i>↩️ Reply to this message to post your own wording (start with \"pm\" to send it privately).</i>");
+  if (!closed) L.push("", `<i>↩️ Reply to this message to post your own wording${PRIVATE_ON ? ' (start with "pm" to send it privately)' : ""}.</i>`);
   const text = L.join("\n").slice(0, 4000);
   if (closed) return { text, reply_markup: { inline_keyboard: [] } };
   const k = c.key;
