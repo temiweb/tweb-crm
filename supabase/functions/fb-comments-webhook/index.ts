@@ -142,6 +142,12 @@ async function diagnose(appId: string): Promise<Record<string, any>> {
     }
   } catch (e) { out.access_key_permissions_error = err(e); }
   out.hints = hints.length ? hints : ["Everything is connected. If public comments still don't arrive, Meta wants App Review (Advanced Access) before it sends you comments from people without a role on the app."];
+  // What each recent ad was matched to (add &post=<post id> to explain one).
+  try {
+    const ads = await db(`social_ad_posts?select=post_id,product,market,product_guessed,ad_link&order=created_at.desc&limit=15`);
+    // deno-lint-ignore no-explicit-any
+    out.recent_ads = (ads ?? []).map((a: any) => ({ post_id: a.post_id, product: a.product ?? "unknown", market: a.market ?? "unknown", how: a.product_guessed === false && a.ad_link ? `matched by link (${a.ad_link})` : "guessed", }));
+  } catch (e) { out.recent_ads_error = err(e); }
   return out;
 }
 
@@ -258,14 +264,17 @@ async function loadCandidates(): Promise<Candidate[]> {
 }
 
 // The ad's text and its button's landing page, read from Facebook.
-async function readAd(postId: string): Promise<{ text: string; link: string }> {
+// `raw`/`error` are only for the ?check=…&post= diagnostic.
+// deno-lint-ignore no-explicit-any
+async function readAd(postId: string): Promise<{ text: string; link: string; raw?: any; error?: string }> {
   try {
     const p = await graph(`${postId}?fields=message,call_to_action,attachments{unshimmed_url,url,target}`);
     // deno-lint-ignore no-explicit-any
     const urls = [p.call_to_action?.value?.link, ...(p.attachments?.data ?? []).flatMap((a: any) => [a.unshimmed_url, a.url, a.target?.url])];
-    return { text: p.message ?? "", link: urls.map(normLink).find(Boolean) ?? "" };
-  } catch {
-    try { return { text: (await graph(`${postId}?fields=message`)).message ?? "", link: "" }; } catch { return { text: "", link: "" }; }
+    return { text: p.message ?? "", link: urls.map(normLink).find(Boolean) ?? "", raw: p };
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    try { return { text: (await graph(`${postId}?fields=message`)).message ?? "", link: "", error }; } catch (e2) { return { text: "", link: "", error: `${error} / ${e2 instanceof Error ? e2.message : e2}` }; }
   }
 }
 
@@ -291,11 +300,35 @@ function matchAd(cands: Candidate[], adLink: string, adText: string): { product:
   return { product: best, market: best?.market ?? market, guessed: true };
 }
 
-// Saved per ad post; an unknown post is retried on its next comment.
+// ?check=…&post=… : what Facebook returns for one ad, and what it matches now.
+// deno-lint-ignore no-explicit-any
+async function diagnosePost(postId: string): Promise<Record<string, any>> {
+  const [cands, rows, ad] = await Promise.all([loadCandidates(), db(`social_ad_posts?post_id=eq.${enc(postId)}&select=*`), readAd(postId)]);
+  const row = rows?.[0];
+  const m = matchAd(cands, ad.link, ad.text);
+  return {
+    post_id: postId,
+    saved_match: row ? { product: row.product, market: row.market, guessed: row.product_guessed, ad_link: row.ad_link } : "this ad hasn't had a comment yet",
+    facebook: {
+      link_found: ad.link || "(none)",
+      ad_text_start: ad.text.slice(0, 200),
+      error: ad.error ?? null,
+      call_to_action: ad.raw?.call_to_action ?? null,
+      // deno-lint-ignore no-explicit-any
+      attachments: ad.raw?.attachments?.data?.map((a: any) => ({ unshimmed_url: a.unshimmed_url ?? null, url: a.url ?? null, target: a.target?.url ?? null })) ?? null,
+    },
+    fact_sheet_links: cands.map(c => ({ market: c.market, product: c.name, links: c.links })),
+    match_now: { product: m.product?.name ?? null, market: m.market, guessed: m.guessed },
+  };
+}
+
+// Saved per ad post. Only a match made from the ad's own link is trusted as
+// final; anything guessed (including matches saved by older versions) is
+// re-checked on each comment, so it corrects itself once the link is known.
 // deno-lint-ignore no-explicit-any
 async function resolveAdPost(postId: string, cands: Candidate[]): Promise<any> {
   const [row] = await db(`social_ad_posts?post_id=eq.${enc(postId)}&select=*`);
-  if (row?.product && row?.market) return row;
+  if (row?.product && row?.market && row?.product_guessed === false && row?.ad_link) return row;
   const ad = row?.ad_link ? { text: row.ad_text ?? "", link: row.ad_link } : await readAd(postId);
   const m = matchAd(cands, ad.link, ad.text);
   const rec = { product: m.product?.name ?? null, market: m.market, product_guessed: m.guessed, ad_text: ad.text.slice(0, 2000), ad_link: ad.link || null };
@@ -542,9 +575,13 @@ export async function handler(req: Request): Promise<Response> {
       } catch (e) { result.ok = false; result.page_subscription_error = e instanceof Error ? e.message : String(e); }
       return json(result.ok ? 200 : 502, result);
     }
-    // Diagnostics: is everything wired for comments to arrive? No secrets in the output.
+    // Diagnostics: is everything wired for comments to arrive, and what was each
+    // ad matched to? &post=<post id or its facebook.com link> explains one ad.
+    // No secrets in the output.
     if (url.searchParams.has("check")) {
       if (!VERIFY_TOKEN || url.searchParams.get("check") !== VERIFY_TOKEN) return json(403, { ok: false, error: "forbidden" });
+      const post = (url.searchParams.get("post") ?? "").trim().replace(/^https?:\/\/(www\.|m\.)?facebook\.com\//i, "").replace(/[/?#].*$/, "");
+      if (post) return json(200, await diagnosePost(post));
       return json(200, await diagnose(APP_ID || url.searchParams.get("app_id") || ""));
     }
     return json(404, { ok: false });
