@@ -1929,6 +1929,14 @@ export default function InfinistoresCRM() {
     } catch (err) { showToast(err.message); await refreshInventoryData(); }
   };
 
+  const doSetFactSheet = async (product, text) => {
+    const ai_fact_sheet = text.trim() || null;
+    setProducts(prev => prev.map(p => p.id === product.id ? { ...p, ai_fact_sheet } : p));
+    setEditProduct(null);
+    try { await sb.update("products", { id: product.id }, { ai_fact_sheet }); showToast("Fact sheet saved. The ad-comments AI uses it from the next comment.", "success"); }
+    catch (err) { showToast(err.message); await refreshInventoryData(); }
+  };
+
   const doDeleteProduct = async (product) => {
     if (!window.confirm(`Delete ${product.name}? This only works if it has no stock or transaction history.`)) return;
     try {
@@ -3361,6 +3369,7 @@ export default function InfinistoresCRM() {
       <Modal open={!!editProduct} onClose={() => setEditProduct(null)} title="Edit product">
         {editProduct && <ProductForm key={editProduct.id} product={editProduct} onSubmit={doEditProduct} />}
         {editProduct && <BonusForm key={`bonus-${editProduct.id}`} product={editProduct} products={products} onSubmit={doSetProductBonus} />}
+        {editProduct && <FactSheetForm key={`facts-${editProduct.id}`} product={editProduct} onSubmit={doSetFactSheet} />}
       </Modal>
 
       <Modal open={showAddOrder} onClose={() => setShowAddOrder(false)} title="Add order" wide>
@@ -3573,6 +3582,20 @@ function AgentForm({ onSubmit, country, agent, knownStates = [] }) {
 function ProductForm({ onSubmit, product }) {
   const [n, sN] = useState(product?.name || "");
   return <div><Inp label="Product name" value={n} onChange={e => sN(e.target.value)} /><Btn onClick={() => { if (n.trim()) onSubmit(n.trim()); }} style={{ width: "100%", justifyContent: "center", marginTop: "4px" }}>{product ? "Save name" : "Add product"}</Btn></div>;
+}
+
+// What the ad-comments AI may say about this product (migration 0026). Prices,
+// offers and delivery promises come ONLY from here.
+function FactSheetForm({ product, onSubmit }) {
+  const [text, setText] = useState(product.ai_fact_sheet || "");
+  const dirty = text !== (product.ai_fact_sheet || "");
+  return <div style={{ marginTop: "18px", paddingTop: "14px", borderTop: `1px solid ${T.border}` }}>
+    <div style={{ fontWeight: 700, fontSize: "13px", marginBottom: "4px" }}>AI fact sheet</div>
+    <div style={{ fontSize: "12px", color: T.textMuted, marginBottom: "10px" }}>What the ad-comments AI is allowed to say about this product: packages and prices, what's included, how it works, delivery and how to order. It never quotes anything that isn't here.</div>
+    <textarea value={text} onChange={e => setText(e.target.value)} rows={12} placeholder={"PRODUCT: …\nPACKAGES: …\nHOW IT WORKS: …\nDELIVERY: …\nHOW TO ORDER: …"}
+      style={{ width: "100%", padding: "10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", fontFamily: T.f, background: T.surfaceAlt, resize: "vertical", boxSizing: "border-box", marginBottom: "10px" }} />
+    <Btn v="secondary" disabled={!dirty} onClick={() => onSubmit(product, text)} style={{ width: "100%", justifyContent: "center" }}>Save fact sheet</Btn>
+  </div>;
 }
 
 // "Each unit ships with N × <item> free" — deducted from the delivering agent's
