@@ -78,6 +78,16 @@ async function graph(path: string, init: RequestInit = {}): Promise<any> {
   return j;
 }
 
+// Until Meta approves pages_messaging (App Review), the bot can't message
+// customers: say what to do instead of showing Meta's error.
+function explain(e: unknown, where: "inbox" | "typed" | "comment"): string {
+  const m = e instanceof Error ? e.message : String(e);
+  if (!/pages_messaging|admins, developers or testers/i.test(m)) return m;
+  return where === "inbox" ? "Facebook hasn't approved the bot to send messages yet. Tap 📋 Copy reply, then 💬 Open inbox and paste it there. The card closes by itself."
+    : where === "typed" ? "Facebook hasn't approved the bot to send messages yet. Copy your message and paste it in your Facebook inbox (💬 Open inbox). The card closes by itself."
+    : "Facebook hasn't approved the bot to send private messages yet. Send it from your Facebook inbox for now.";
+}
+
 // ── Telegram ──
 // deno-lint-ignore no-explicit-any
 async function tg(method: string, body: Record<string, unknown>): Promise<any> {
@@ -164,17 +174,21 @@ function renderInboxCard(c: any, convo: any, thread: any[]): { text: string; rep
   if (c.draft_reply) L.push(`<b>Reply:</b> ${esc(c.draft_reply)}`);
   if (c.ai_reason) L.push(`<i>Why: ${esc(c.ai_reason)}</i>`);
   const done: string[] = [];
-  if (c.replied_at) done.push(`✅ Sent${c.replied_edited ? " (your wording)" : ""}: "${esc(String(c.replied_text || "").slice(0, 300))}"`);
+  if (c.status === "answered_elsewhere") done.push(`✅ Answered from your Facebook inbox${c.replied_text ? `${c.replied_edited ? " (your wording)" : " (the draft)"}: "${esc(String(c.replied_text).slice(0, 300))}"` : ""}`);
+  else if (c.replied_at) done.push(`✅ Sent${c.replied_edited ? " (your wording)" : ""}: "${esc(String(c.replied_text || "").slice(0, 300))}"`);
   if (c.skipped_at) done.push("⏭ Skipped");
   if (c.status === "superseded") done.push("↪️ They wrote again: see the newer card");
-  if (c.status === "answered_elsewhere") done.push("✅ Answered from your Facebook inbox");
   if (done.length) L.push("", ...done);
   if (!closed) L.push("", "<i>↩️ Reply to this message to send your own wording.</i>");
   const text = L.join("\n").slice(0, 4000);
   if (closed) return { text, reply_markup: { inline_keyboard: [] } };
   const k = c.key;
-  const rows: { text: string; callback_data?: string; url?: string }[][] = [];
-  if (c.draft_reply && !c.replied_at && open) rows.push([{ text: "✅ Send reply", callback_data: `xs:${k}` }]);
+  const rows: { text: string; callback_data?: string; url?: string; copy_text?: { text: string } }[][] = [];
+  const r1: { text: string; callback_data?: string; copy_text?: { text: string } }[] = [];
+  if (c.draft_reply && !c.replied_at && open) r1.push({ text: "✅ Send reply", callback_data: `xs:${k}` });
+  // Copy, then paste in the Facebook inbox (Telegram allows up to 256 characters).
+  if (c.draft_reply && !c.replied_at && String(c.draft_reply).length <= 256) r1.push({ text: "📋 Copy reply", copy_text: { text: String(c.draft_reply) } });
+  if (r1.length) rows.push(r1);
   rows.push([c.replied_at ? { text: "✔ Done", callback_data: `xd:${k}` } : { text: "⏭ Skip", callback_data: `xk:${k}` }, { text: "💬 Open inbox", url: FB_INBOX }]);
   return { text, reply_markup: { inline_keyboard: rows } };
 }
@@ -285,7 +299,7 @@ async function onInboxCallback(code: string, key: number, answer: (t: string, a?
     await refreshInboxCard(await loadMsg(key));
     await answer("Done ✓");
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = explain(e, "inbox");
     await patchMsg(key, { error: msg.slice(0, 500) }).catch(() => {});
     await refreshInboxCard(await loadMsg(key)).catch(() => {});
     await answer(msg.slice(0, 190), true);
@@ -324,7 +338,7 @@ async function onCallback(q: any): Promise<void> {
     await refreshCard(c);
     await answer("Done ✓");
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = explain(e, "comment");
     await patchComment(key, { error: msg.slice(0, 500) }).catch(() => {});
     await refreshCard({ ...(await loadByKey(key)) }).catch(() => {});
     await answer(msg.slice(0, 190), true);
@@ -348,7 +362,7 @@ async function onMessage(m: any): Promise<void> {
         if (im.replied_at) throw new Error("A reply was already sent from this card. Reply from your Facebook inbox to send more.");
         await sendInbox(im, text.replace(/^pm\b[:\s-]*/i, ""), true);
         await refreshInboxCard(await loadMsg(im.key));
-      } catch (e) { await warn(e instanceof Error ? e.message : String(e)); }
+      } catch (e) { await warn(explain(e, "typed")); }
       return;
     }
   }
@@ -362,7 +376,7 @@ async function onMessage(m: any): Promise<void> {
     if (isPrivate) await doPrivate(c, body); else await doReply(c, body, true);
     await refreshCard(await loadByKey(c.key));
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = explain(e, "comment");
     await tg("sendMessage", { chat_id: TG_COMMENTS_CHAT, reply_to_message_id: m.message_id, text: `⚠️ Not sent: ${msg}` }).catch(() => {});
   }
 }
