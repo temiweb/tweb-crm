@@ -9,7 +9,10 @@
 // (X-Hub-Signature-256, HMAC of the raw body with META_APP_SECRET).
 //
 //   GET  ?hub.mode=subscribe…      Meta's webhook verification handshake
-//   GET  ?setup=<META_VERIFY_TOKEN> one-time: subscribe the Page's "feed"
+//   GET  ?setup=<META_VERIFY_TOKEN> one-time: set the app's Page "feed" webhook
+//                                   (needs META_APP_ID or &app_id=) and
+//                                   subscribe the Page to the app
+//   GET  ?check=<META_VERIFY_TOKEN> plain-language diagnosis of the wiring
 //   POST                            webhook events
 //
 // Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (auto), META_APP_SECRET,
@@ -31,6 +34,7 @@ const APP_SECRET = env("META_APP_SECRET");
 const SYSTEM_TOKEN = env("META_SYSTEM_TOKEN").replace(/^Bearer\s+/i, "");
 const VERIFY_TOKEN = env("META_VERIFY_TOKEN");
 const PAGE_ID = env("META_PAGE_ID", "972627239274788");
+const APP_ID = env("META_APP_ID"); // for app-level webhook setup/check (also accepted as ?app_id=)
 const GRAPH = `https://graph.facebook.com/${env("META_GRAPH_VERSION", "v23.0")}`;
 const TG_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TG_COMMENTS_CHAT = env("TELEGRAM_COMMENTS_CHAT_ID", "-5351414879");
@@ -84,6 +88,61 @@ async function graph(path: string, init: RequestInit = {}): Promise<any> {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Meta ${path.split("?")[0]}: ${j?.error?.message ?? r.status}`);
   return j;
+}
+
+// App-level calls (webhook subscriptions) use the app access token "id|secret".
+const CALLBACK_URL = `${SUPABASE_URL}/functions/v1/fb-comments-webhook`;
+// deno-lint-ignore no-explicit-any
+async function appGraph(appId: string, path: string, init: RequestInit = {}): Promise<any> {
+  const r = await fetch(`${GRAPH}/${path}`, { ...init, headers: { Authorization: `Bearer ${appId}|${APP_SECRET}`, ...(init.headers ?? {}) } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Meta ${path.split("?")[0]}: ${j?.error?.message ?? r.status}`);
+  return j;
+}
+
+// Plain-language check of everything comments need to arrive. No secrets returned.
+// deno-lint-ignore no-explicit-any
+async function diagnose(appId: string): Promise<Record<string, any>> {
+  const err = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  // deno-lint-ignore no-explicit-any
+  const out: Record<string, any> = { page_id: PAGE_ID, callback_url: CALLBACK_URL, ai: AI_KEY ? `${PROVIDER} (${MODEL_ROUTINE})` : "off: plain cards" };
+  const hints: string[] = [];
+  if (appId) {
+    try {
+      const subs = await appGraph(appId, `${appId}/subscriptions`);
+      // deno-lint-ignore no-explicit-any
+      const page = (subs.data ?? []).find((s: any) => s.object === "page");
+      // deno-lint-ignore no-explicit-any
+      const fields: string[] = (page?.fields ?? []).map((f: any) => f.name);
+      out.app_page_webhook = page ? { active: page.active, callback_url: page.callback_url, fields } : "none";
+      if (!page) hints.push("The app has no Page webhook yet. Open the setup link.");
+      else {
+        if (!fields.includes("feed")) hints.push('The app\'s Page webhook doesn\'t include "feed" (comments). Open the setup link to add it.');
+        if (page.callback_url !== CALLBACK_URL) hints.push(`The app's Page webhook points to ${page.callback_url}, not this function. Open the setup link.`);
+        if (page.active === false) hints.push("The app's Page webhook is switched off.");
+      }
+    } catch (e) { out.app_page_webhook_error = err(e); hints.push("Couldn't read the app's webhooks. Check META_APP_ID and META_APP_SECRET are from the same app."); }
+  } else hints.push("Add META_APP_ID (or &app_id=) so the app's webhook settings can be checked.");
+  try {
+    const s = await graph(`${PAGE_ID}/subscribed_apps`);
+    // deno-lint-ignore no-explicit-any
+    out.page_subscribed_apps = (s.data ?? []).map((a: any) => ({ id: a.id, name: a.name, fields: a.subscribed_fields ?? [] }));
+    // deno-lint-ignore no-explicit-any
+    const mine = appId ? (s.data ?? []).find((a: any) => String(a.id) === String(appId)) : null;
+    if (appId && !mine) hints.push("Your Page isn't subscribed to this app. Open the setup link.");
+    if (mine && !(mine.subscribed_fields ?? []).includes("feed")) hints.push('Your Page is subscribed to the app, but not for "feed". Open the setup link.');
+  } catch (e) { out.page_subscribed_apps_error = err(e); hints.push("Couldn't read your Page's subscriptions (check the access key's Page permissions)."); }
+  try {
+    const p = await fetch(`${GRAPH}/me/permissions`, { headers: { Authorization: `Bearer ${SYSTEM_TOKEN}` } }).then(r => r.json());
+    // deno-lint-ignore no-explicit-any
+    const granted: string[] = (p.data ?? []).filter((x: any) => x.status === "granted").map((x: any) => x.permission);
+    out.access_key_permissions = granted;
+    for (const need of ["pages_read_engagement", "pages_read_user_content", "pages_manage_engagement", "pages_manage_metadata", "pages_messaging"]) {
+      if (!granted.includes(need)) hints.push(`The access key is missing "${need}". Regenerate the system-user token with that box ticked.`);
+    }
+  } catch (e) { out.access_key_permissions_error = err(e); }
+  out.hints = hints.length ? hints : ["Everything is connected. If public comments still don't arrive, Meta wants App Review (Advanced Access) before it sends you comments from people without a role on the app."];
+  return out;
 }
 
 // Meta signs the raw body: X-Hub-Signature-256: sha256=<hex HMAC>.
@@ -391,13 +450,30 @@ export async function handler(req: Request): Promise<Response> {
         ? new Response(url.searchParams.get("hub.challenge") ?? "", { status: 200 })
         : new Response("forbidden", { status: 403 });
     }
-    // One-time setup: subscribe the Page to this app's "feed" webhook.
+    // One-time setup: (1) tell Meta to send this app the Page "feed" events
+    // (comments) at this address, and (2) subscribe the Page to the app.
     if (url.searchParams.has("setup")) {
       if (!VERIFY_TOKEN || url.searchParams.get("setup") !== VERIFY_TOKEN) return json(403, { ok: false, error: "forbidden" });
+      const appId = APP_ID || url.searchParams.get("app_id") || "";
+      // deno-lint-ignore no-explicit-any
+      const result: Record<string, any> = { ok: true };
+      if (appId) {
+        try {
+          result.app_webhook = await appGraph(appId, `${appId}/subscriptions`, {
+            method: "POST",
+            body: new URLSearchParams({ object: "page", callback_url: CALLBACK_URL, fields: "feed", include_values: "true", verify_token: VERIFY_TOKEN }),
+          });
+        } catch (e) { result.ok = false; result.app_webhook_error = e instanceof Error ? e.message : String(e); }
+      } else result.app_webhook = "skipped: add META_APP_ID (or &app_id=) to also set the app's feed webhook";
       try {
-        const r = await graph(`${PAGE_ID}/subscribed_apps`, { method: "POST", body: new URLSearchParams({ subscribed_fields: "feed" }) });
-        return json(200, { ok: true, subscribed: r });
-      } catch (e) { return json(502, { ok: false, error: e instanceof Error ? e.message : String(e) }); }
+        result.page_subscription = await graph(`${PAGE_ID}/subscribed_apps`, { method: "POST", body: new URLSearchParams({ subscribed_fields: "feed" }) });
+      } catch (e) { result.ok = false; result.page_subscription_error = e instanceof Error ? e.message : String(e); }
+      return json(result.ok ? 200 : 502, result);
+    }
+    // Diagnostics: is everything wired for comments to arrive? No secrets in the output.
+    if (url.searchParams.has("check")) {
+      if (!VERIFY_TOKEN || url.searchParams.get("check") !== VERIFY_TOKEN) return json(403, { ok: false, error: "forbidden" });
+      return json(200, await diagnose(APP_ID || url.searchParams.get("app_id") || ""));
     }
     return json(404, { ok: false });
   }
