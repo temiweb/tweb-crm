@@ -67,6 +67,26 @@ function num(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+// ── Exact location (VDL requirement) ──
+// Roughly Ghana's borders: a pin outside is a mistake (VPN, phone abroad).
+const inGhana = (lat: number, lng: number) => lat >= 4.5 && lat <= 11.3 && lng >= -3.4 && lng <= 1.3;
+// The form's location field holds "lat,lng,accuracy" (from "use my location").
+function readPin(body: Record<string, unknown>): { lat: number; lng: number; acc: number | null } | null {
+  let lat = num(body.latitude), lng = num(body.longitude), acc = num(body.location_accuracy);
+  const loc = asStr(body.location).trim();
+  if ((lat == null || lng == null) && loc) {
+    const m = loc.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)(?:\s*,\s*(\d+(?:\.\d+)?))?/);
+    if (m) { lat = Number(m[1]); lng = Number(m[2]); acc = m[3] ? Number(m[3]) : acc; }
+  }
+  if (lat == null || lng == null || !inGhana(lat, lng)) return null;
+  return { lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, acc: acc != null ? Math.round(acc) : null };
+}
+// GhanaPostGPS digital address → "GA-123-4567", or null if it isn't one.
+function digitalAddress(raw: string): string | null {
+  const m = raw.toUpperCase().replace(/\s+/g, "").match(/^([A-Z]{2})-?(\d{3,4})-?(\d{4})$/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
 function json(status: number, obj: unknown): Response {
   return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 }
@@ -108,8 +128,15 @@ Deno.serve(async (req) => {
   const discount = num(body.discount) ?? num(pkgParts[2]) ?? 0;
   const packageLabel = asStr(body.package_label).trim() || pkgParts.slice(3).join("|").trim();
 
+  // Exact location: the customer's pin and/or digital address (either may be missing;
+  // the operator adds one before approving).
+  const pin = readPin(body);
+  const digitalRaw = asStr(body.digital_address).trim();
+  const digital = digitalRaw ? digitalAddress(digitalRaw) : null;
+
   // Comment for VDL's delivery team — alt phone, notes, full raw address.
-  const comment = [altPhone && `Alt: ${altPhone}`, notes, rawAddress].filter(Boolean).join("\n");
+  const comment = [altPhone && `Alt: ${altPhone}`, notes, rawAddress,
+    digitalRaw && !digital && `Digital address (as typed, not valid): ${digitalRaw.slice(0, 40)}`].filter(Boolean).join("\n");
 
   // Resolve a display name from the catalogue mirror (falls back to the code).
   let productName = productCode;
@@ -150,6 +177,8 @@ Deno.serve(async (req) => {
     gh_product_code: productCode, gh_quantity: quantity, gh_expected_total: expectedTotal,
     gh_discount_amount: discount, gh_region_name: region, gh_package_label: packageLabel,
     gh_raw_address: rawAddress, gh_location: rawAddress,
+    gh_lat: pin?.lat ?? null, gh_lng: pin?.lng ?? null, gh_pin_source: pin ? "checkout" : null,
+    gh_pin_accuracy_m: pin?.acc ?? null, gh_digital_address: digital,
     vdl_sync_status: syncStatus, vdl_sync_error: syncError,
   };
   const sRes = await fetch(`${SUPABASE_URL}/rest/v1/vdl_orders`, { method: "POST", headers: svc, body: JSON.stringify([sidecar]) });

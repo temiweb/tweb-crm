@@ -12,6 +12,8 @@
 // Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (auto), VDL_API_BASE_URL,
 //      VDL_API_TOKEN, VDL_DISCOUNT_PER_UNIT (true/false), VDL_PUSH_BATCH
 //      (default 3), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
+//      Optional: VDL_LAT_FIELD / VDL_LNG_FIELD (default latitude / longitude),
+//      VDL_REQUIRE_LOCATION (default on: no pin or digital address → held).
 // ============================================================
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -22,6 +24,12 @@ const VDL_TOKEN = (Deno.env.get("VDL_API_TOKEN") ?? "")
 const DISCOUNT_PER_UNIT = (Deno.env.get("VDL_DISCOUNT_PER_UNIT") ?? "false").toLowerCase() === "true";
 const BATCH = parseInt(Deno.env.get("VDL_PUSH_BATCH") ?? "3", 10);
 const BACKOFF_MIN = [2, 8, 30, 120, 480];
+// Exact location (VDL requirement, Dec 2026). VDL: "two fields for longitude
+// and latitude" — names overridable until confirmed from their API docs.
+const LAT_FIELD = (Deno.env.get("VDL_LAT_FIELD") ?? "latitude").trim();
+const LNG_FIELD = (Deno.env.get("VDL_LNG_FIELD") ?? "longitude").trim();
+// Never send VDL an order without a pin or digital address (set "off" to allow).
+const REQUIRE_LOCATION = (Deno.env.get("VDL_REQUIRE_LOCATION") ?? "on").toLowerCase() !== "off";
 
 const svc = { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, "Content-Type": "application/json" };
 const vdlHeaders = { Authorization: `Bearer ${VDL_TOKEN}`, Accept: "application/json", "Content-Type": "application/json" };
@@ -124,6 +132,9 @@ Deno.serve(async () => {
     const p = prod[String(v.gh_product_code ?? "")];
     if (!p || !p.active) { await hold(v, "unknown_product", name); results.push({ order: v.order_id, outcome: "held", error: "unknown_product", code: v.gh_product_code }); continue; }
     if (v.gh_quantity == null || v.gh_expected_total == null) { await hold(v, "missing_structured_fields", name); results.push({ order: v.order_id, outcome: "held", error: "missing_structured_fields" }); continue; }
+    const hasPin = v.gh_lat != null && v.gh_lng != null;
+    const digital = String(v.gh_digital_address ?? "").trim();
+    if (REQUIRE_LOCATION && !hasPin && !digital) { await hold(v, "missing_location", name); results.push({ order: v.order_id, outcome: "held", error: "missing_location" }); continue; }
     if (p.qty < (v.gh_quantity as number)) { await hold(v, "insufficient_stock", name); results.push({ order: v.order_id, outcome: "held", error: "insufficient_stock", have: p.qty, need: v.gh_quantity }); continue; }
 
     // Timeout dedup: a prior attempt may have created the order despite a timeout.
@@ -135,15 +146,19 @@ Deno.serve(async () => {
     // Build the request.
     const qty = v.gh_quantity as number;
     const discount = DISCOUNT_PER_UNIT && qty ? Math.round((Number(v.gh_discount_amount || 0) / qty) * 100) / 100 : Number(v.gh_discount_amount || 0);
+    const landmark = (v.gh_location as string) || String(o.address ?? "");
+    const lat = hasPin ? Number(v.gh_lat) : null, lng = hasPin ? Number(v.gh_lng) : null;
     const reqBody: Record<string, unknown> = {
       customer_name: name,
-      customer_location: (v.gh_location as string) || String(o.address ?? ""),
+      customer_location: [digital, landmark].filter(Boolean).join(" · "),
       customer_phone_number: phone,
       amount_received_from_customer: 0,
-      comment: String(o.notes ?? ""),
+      // The rider's comment also gets a tappable map link to the pin.
+      comment: [String(o.notes ?? "").trim(), hasPin && `📍 Map: https://maps.google.com/?q=${lat},${lng}`].filter(Boolean).join("\n"),
       region_id: rid,
       products: [{ code: v.gh_product_code, quantity: qty, discount_amount: discount }],
     };
+    if (hasPin && LAT_FIELD && LNG_FIELD) { reqBody[LAT_FIELD] = lat; reqBody[LNG_FIELD] = lng; }
 
     let r: Response, text: string;
     try {

@@ -528,7 +528,7 @@ function loadGoogleMaps() {
 // is blocked for new Google customers). Keeps our own controlled input and
 // renders a custom dropdown positioned fixed (so a table row can't clip it).
 // Degrades to a plain input when no key is set or Maps fails to load.
-function AddressAutocomplete({ value, onChange, placeholder, style, country = "gh" }) {
+function AddressAutocomplete({ value, onChange, placeholder, style, country = "gh", onPlace }) {
   const inputRef = useRef(null);
   const libRef = useRef(null);
   const tokenRef = useRef(null);
@@ -562,10 +562,19 @@ function AddressAutocomplete({ value, onChange, placeholder, style, country = "g
     }, 300);
   };
 
-  const pick = (s) => {
+  const pick = async (s) => {
     const text = s?.placePrediction?.text?.text || "";
     if (text) onChange(text);
     setSugs([]);
+    // The picked place's coordinates (ends the billing session).
+    if (onPlace && s?.placePrediction?.toPlace) {
+      try {
+        const place = s.placePrediction.toPlace();
+        await place.fetchFields({ fields: ["location"] });
+        const lat = place.location?.lat?.(), lng = place.location?.lng?.();
+        if (Number.isFinite(lat) && Number.isFinite(lng)) onPlace({ lat, lng, label: text });
+      } catch (e) { console.warn("[gh-autocomplete] place location", e?.message || e); }
+    }
     if (libRef.current) tokenRef.current = new libRef.current.AutocompleteSessionToken(); // fresh billing session
   };
 
@@ -579,6 +588,64 @@ function AddressAutocomplete({ value, onChange, placeholder, style, country = "g
         {sugs.map((s, i) => <div key={i} onMouseDown={() => pick(s)} style={{ padding: "8px 10px", fontSize: "12px", cursor: "pointer", color: T.text, borderTop: i ? `1px solid ${T.borderLight}` : "none" }}>{s?.placePrediction?.text?.text}</div>)}
       </div>, document.body)}
   </>;
+}
+
+// ── Exact customer location (VDL requirement) ──
+// A Ghana order needs a pin (lat/lng) or a GhanaPostGPS digital address
+// before it's approved.
+const inGhanaBox = (lat, lng) => lat >= 4.5 && lat <= 11.3 && lng >= -3.4 && lng <= 1.3;
+const round6 = n => Math.round(n * 1e6) / 1e6;
+// A pasted WhatsApp location, Google Maps link, "lat, lng" or digital address.
+function parseGhLocation(raw) {
+  const t = String(raw || "").trim();
+  if (!t) return null;
+  const da = t.toUpperCase().replace(/\s+/g, "").match(/^([A-Z]{2})-?(\d{3,4})-?(\d{4})$/);
+  if (da) return { digital: `${da[1]}-${da[2]}-${da[3]}` };
+  if (/maps\.app\.goo\.gl|goo\.gl\/maps/i.test(t)) return { error: "Short Google links can't be read here. Open the link, then copy the long address from the browser bar, or the coordinates." };
+  let s = t; try { s = decodeURIComponent(t); } catch { /* keep as typed */ }
+  const m = s.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/)
+    || s.match(/[?&](?:q|query|ll|destination|center)=(?:loc:)?(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/)
+    || s.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/)
+    || s.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/);
+  if (!m) return { error: "No location found. Paste a WhatsApp location, a Google Maps link, coordinates (5.6037, -0.1870) or a digital address (GA-123-4567)." };
+  const lat = Number(m[1]), lng = Number(m[2]);
+  if (!inGhanaBox(lat, lng)) return { error: "That point isn't in Ghana. Check the link." };
+  return { lat: round6(lat), lng: round6(lng) };
+}
+const savedGhPin = v => (v?.gh_lat != null && v?.gh_lng != null) ? { lat: Number(v.gh_lat), lng: Number(v.gh_lng), source: v.gh_pin_source || "pasted", acc: v.gh_pin_accuracy_m ?? null } : null;
+const PIN_SOURCE = { checkout: "customer's pin", search: "from search, may be area-level", pasted: "pasted" };
+// Pin + digital address editor. pin = {lat,lng,source,acc} | null.
+function GhLocationField({ pin, digital, onPin, onDigital, compact = false }) {
+  const [text, setText] = useState("");
+  const [err, setErr] = useState("");
+  const apply = (raw) => {
+    const r = parseGhLocation(raw);
+    if (!r) { setErr(""); return; }
+    if (r.error) { setErr(r.error); return; }
+    if (r.digital) onDigital(r.digital); else onPin({ lat: r.lat, lng: r.lng, source: "pasted", acc: null });
+    setText(""); setErr("");
+  };
+  const chip = { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "10.5px", fontWeight: 700, padding: "2px 8px", borderRadius: "20px" };
+  const x = { border: "none", background: "none", cursor: "pointer", color: T.textMuted, fontSize: "11px", padding: 0, lineHeight: 1 };
+  const weak = pin && (pin.source === "search" || (pin.acc != null && pin.acc > 150));
+  return <div style={{ marginTop: compact ? "4px" : 0 }}>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", alignItems: "center" }}>
+      {pin && <span style={{ ...chip, background: weak ? T.warningBg : T.accentLight, color: weak ? T.warning : T.accent }} title={`${pin.lat}, ${pin.lng}`}>
+        📍 Pinned · {PIN_SOURCE[pin.source] || pin.source}{pin.acc != null ? ` ±${pin.acc}m` : ""}
+        <a href={`https://www.google.com/maps?q=${pin.lat},${pin.lng}`} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>map ↗</a>
+        <button type="button" style={x} onClick={() => onPin(null)} aria-label="Remove pin">✕</button>
+      </span>}
+      {digital && <span style={{ ...chip, background: T.accentLight, color: T.accent }}>🏷 {digital}<button type="button" style={x} onClick={() => onDigital("")} aria-label="Remove digital address">✕</button></span>}
+      {!pin && !digital && <span style={{ ...chip, background: T.dangerBg, color: T.danger }}>No exact location yet</span>}
+    </div>
+    {(!pin || !digital) && <input value={text} placeholder={pin ? "Add digital address (GA-123-4567)" : "Paste WhatsApp location, Maps link or GA-123-4567"}
+      onChange={e => { setText(e.target.value); setErr(""); }}
+      onPaste={e => { const v = e.clipboardData.getData("text"); e.preventDefault(); setText(v); apply(v); }}
+      onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); apply(text); } }}
+      onBlur={() => text && apply(text)}
+      style={{ width: "100%", marginTop: "4px", padding: compact ? "5px 8px" : "8px 10px", border: `1.5px dashed ${err ? T.danger : T.border}`, borderRadius: T.rs, fontSize: "11.5px", background: T.surface, boxSizing: "border-box" }} />}
+    {err && <div style={{ fontSize: "10.5px", color: T.danger, marginTop: "3px" }}>{err}</div>}
+  </div>;
 }
 
 // ═══════════════════════════════════════════════
@@ -2995,6 +3062,8 @@ export default function InfinistoresCRM() {
       vdl_state_label: row.vdl_state_label, vdl_amount_due_customer: row.vdl_amount_due_customer,
       vdl_vendor_amount_due: row.vdl_vendor_amount_due, vdl_commission_amount: row.vdl_commission_amount,
       vdl_delivery_fee: row.vdl_delivery_fee, vdl_packaging_fee: row.vdl_packaging_fee,
+      gh_lat: row.gh_lat, gh_lng: row.gh_lng, gh_pin_source: row.gh_pin_source,
+      gh_pin_accuracy_m: row.gh_pin_accuracy_m, gh_digital_address: row.gh_digital_address,
     },
   }));
   const ghReview = ghScope === "review" ? ghOrders : [];
@@ -3018,14 +3087,31 @@ export default function InfinistoresCRM() {
   const draftVal = (id, field, fb) => (ghDraft[id] && ghDraft[id][field] !== undefined) ? ghDraft[id][field] : fb;
   const setDraft = (id, field, value) => setGhDraft(d => ({ ...d, [id]: { ...(d[id] || {}), [field]: value } }));
   const toggleGhSel = id => setGhSel(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  // Exact location (pin and/or digital address): the draft if edited, else what's saved.
+  const ghLoc = o => ({ pin: draftVal(o.id, "pin", savedGhPin(o.vdl)), digital: draftVal(o.id, "digital", o.vdl.gh_digital_address || "") });
+  const ghLocPatch = ({ pin, digital }) => ({
+    gh_lat: pin?.lat ?? null, gh_lng: pin?.lng ?? null, gh_pin_source: pin ? pin.source : null,
+    gh_pin_accuracy_m: pin?.acc ?? null, gh_digital_address: digital || null,
+  });
+  const ghHasLoc = o => { const l = ghLoc(o); return !!(l.pin || l.digital); };
+  const NO_LOC_MSG = "Add the exact location first: paste the customer's WhatsApp location, a Google Maps link or their digital address.";
+  // A suggestion picked in the address box pins the order, unless a better pin is already there.
+  const pinFromSearch = (o, p) => { const cur = ghLoc(o).pin; if (!cur || cur.source === "search") setDraft(o.id, "pin", { lat: round6(p.lat), lng: round6(p.lng), source: "search", acc: null }); };
   const doGhApprove = async (o) => {
+    if (!ghHasLoc(o)) { showToast(NO_LOC_MSG); return; }
     const location = draftVal(o.id, "location", o.vdl.gh_location || o.address || "");
-    try { await sb.update("vdl_orders", { order_id: o.id }, { gh_location: location, vdl_sync_status: "approved" }); removeGhRows(o.id); showToast("Order approved for VDL", "success"); }
+    try { await sb.update("vdl_orders", { order_id: o.id }, { gh_location: location, ...ghLocPatch(ghLoc(o)), vdl_sync_status: "approved" }); removeGhRows(o.id); showToast("Order approved for VDL", "success"); }
     catch (err) { showToast(err.message); await loadAll(); }
   };
   const doGhBulkApprove = async () => {
-    const ids = [...ghSel];
-    try { await Promise.all(ids.map(id => sb.update("vdl_orders", { order_id: id }, { vdl_sync_status: "approved" }))); removeGhRows(ids); setGhSel(new Set()); }
+    const sel = ghReview.filter(o => ghSel.has(o.id));
+    const ready = sel.filter(ghHasLoc), skipped = sel.length - ready.length;
+    if (!ready.length) { showToast(`None of the selected orders has an exact location yet. ${NO_LOC_MSG}`); return; }
+    try {
+      await Promise.all(ready.map(o => sb.update("vdl_orders", { order_id: o.id }, { ...ghLocPatch(ghLoc(o)), vdl_sync_status: "approved" })));
+      removeGhRows(ready.map(o => o.id)); setGhSel(new Set(sel.filter(o => !ghHasLoc(o)).map(o => o.id)));
+      showToast(skipped ? `${ready.length} approved · ${skipped} still need an exact location` : `${ready.length} approved for VDL`, skipped ? undefined : "success");
+    }
     catch (err) { showToast(err.message); await loadAll(); }
   };
   const doGhReReview = async (o) => {
@@ -3035,6 +3121,7 @@ export default function InfinistoresCRM() {
       gh_expected_total: Number(draftVal(o.id, "total", o.vdl.gh_expected_total)) || null,
       gh_discount_amount: Number(draftVal(o.id, "discount", o.vdl.gh_discount_amount)) || 0,
       gh_location: draftVal(o.id, "location", o.vdl.gh_location || o.address || ""),
+      ...ghLocPatch(ghLoc(o)),
       vdl_sync_status: "needs_review", vdl_sync_error: null,
     };
     try { await sb.update("vdl_orders", { order_id: o.id }, patch); removeGhRows(o.id); showToast("Sent back to review", "success"); }
@@ -3053,6 +3140,7 @@ export default function InfinistoresCRM() {
       gh_location: o.vdl.gh_location || "", gh_region_name: o.vdl.gh_region_name || "",
       gh_quantity: Number(o.vdl.gh_quantity) || null, gh_expected_total: Number(o.vdl.gh_expected_total) || null,
       gh_discount_amount: Number(o.vdl.gh_discount_amount) || 0,
+      ...ghLocPatch({ pin: savedGhPin(o.vdl), digital: o.vdl.gh_digital_address }),
     };
     setEditGhOrder(null);
     try {
@@ -3091,11 +3179,11 @@ export default function InfinistoresCRM() {
       {ghanaTab === "review" && (ghLoading ? ghEmpty("Loading orders awaiting review…") : ghReview.length === 0 ? ghEmpty("No orders awaiting review") : <>
         {ghSel.size > 0 && <div style={{ display: "flex", gap: "8px", alignItems: "center", background: T.accentLight, padding: "10px 14px", borderRadius: T.rs, border: `1.5px solid ${T.accentMid}`, marginBottom: "12px" }}>
           <span style={{ fontWeight: 700, color: T.accent, fontSize: "13px" }}>{ghSel.size} selected</span>
-          <Btn sz="sm" onClick={doGhBulkApprove}>Approve selected (uses current address)</Btn>
+          <Btn sz="sm" onClick={doGhBulkApprove}>Approve selected (ones with an exact location)</Btn>
           <Btn v="secondary" sz="sm" onClick={() => setGhSel(new Set())}>Clear</Btn>
         </div>}
         <Card style={{ overflow: "hidden" }}><div style={{ overflowX: "auto" }}><table className="cx-table">
-          <thead><tr><th style={{ width: "36px" }}></th><th>Customer</th><th>Package</th><th>Region</th><th>Delivery location (correct if needed)</th><th className="r">Approve</th></tr></thead>
+          <thead><tr><th style={{ width: "36px" }}></th><th>Customer</th><th>Package</th><th>Region</th><th>Delivery location + exact pin</th><th className="r">Approve</th></tr></thead>
           <tbody>{ghReview.map(o => (
             <tr key={o.id}>
               <td><input type="checkbox" checked={ghSel.has(o.id)} onChange={() => toggleGhSel(o.id)} style={{ width: "15px", height: "15px", accentColor: T.accent }} /></td>
@@ -3103,11 +3191,12 @@ export default function InfinistoresCRM() {
               <td><div style={{ fontWeight: 600, fontSize: "13px" }}>{o.product} ×{o.vdl.gh_quantity}</div><div style={{ fontSize: "11px", color: T.textMuted }}>{ghMoney(o.vdl.gh_expected_total)}{o.vdl.gh_discount_amount > 0 ? ` · save ${ghMoney(o.vdl.gh_discount_amount)}` : ""}</div></td>
               <td style={{ fontSize: "12px" }}>{o.state}</td>
               <td style={{ minWidth: "240px" }}>
-                <AddressAutocomplete value={draftVal(o.id, "location", o.vdl.gh_location || o.address || "")} onChange={v => setDraft(o.id, "location", v)} placeholder="Closest landmark for VDL" style={{ width: "100%", padding: "7px 9px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "12px", background: T.surface, boxSizing: "border-box" }} />
+                <AddressAutocomplete value={draftVal(o.id, "location", o.vdl.gh_location || o.address || "")} onChange={v => setDraft(o.id, "location", v)} onPlace={p => pinFromSearch(o, p)} placeholder="Closest landmark for VDL" style={{ width: "100%", padding: "7px 9px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "12px", background: T.surface, boxSizing: "border-box" }} />
                 <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", marginTop: "3px", alignItems: "center" }}>
                   <span title={o.vdl.gh_raw_address} style={{ fontSize: "10px", color: T.textMuted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "170px" }}>{o.vdl.gh_raw_address}</span>
                   <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${o.vdl.gh_raw_address || o.address || ""}, Ghana`)}`} target="_blank" rel="noopener noreferrer" style={{ fontSize: "10px", color: T.accent, fontWeight: 700, whiteSpace: "nowrap", textDecoration: "none" }}>Maps ↗</a>
                 </div>
+                <GhLocationField compact pin={ghLoc(o).pin} digital={ghLoc(o).digital} onPin={p => setDraft(o.id, "pin", p)} onDigital={d => setDraft(o.id, "digital", d)} />
               </td>
               <td className="r"><div style={{ display: "flex", gap: "4px", justifyContent: "flex-end", alignItems: "center" }}><Btn v="secondary" sz="xs" onClick={() => openGhEdit(o)}><Pencil size={13} />Edit</Btn><Btn sz="xs" onClick={() => doGhApprove(o)}>Approve</Btn>{caps.del && <Btn v="ghost" sz="xs" onClick={() => doGhDelete(o)} style={{ color: T.danger }} aria-label="Delete order"><Trash2 size={13} /></Btn>}</div></td>
             </tr>
@@ -3132,6 +3221,9 @@ export default function InfinistoresCRM() {
               <label style={{ fontSize: "11px", color: T.textMuted }}>Quantity<input type="number" value={draftVal(o.id, "quantity", o.vdl.gh_quantity ?? "")} onChange={e => setDraft(o.id, "quantity", e.target.value)} style={{ width: "100%", padding: "8px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "12px", background: T.surface, marginTop: "3px" }} /></label>
               <label style={{ fontSize: "11px", color: T.textMuted }}>Expected total<input type="number" value={draftVal(o.id, "total", o.vdl.gh_expected_total ?? "")} onChange={e => setDraft(o.id, "total", e.target.value)} style={{ width: "100%", padding: "8px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "12px", background: T.surface, marginTop: "3px" }} /></label>
               <label style={{ fontSize: "11px", color: T.textMuted }}>Discount<input type="number" value={draftVal(o.id, "discount", o.vdl.gh_discount_amount ?? 0)} onChange={e => setDraft(o.id, "discount", e.target.value)} style={{ width: "100%", padding: "8px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "12px", background: T.surface, marginTop: "3px" }} /></label>
+              <div style={{ gridColumn: "1/-1", fontSize: "11px", color: T.textMuted }}>Exact location
+                <GhLocationField pin={ghLoc(o).pin} digital={ghLoc(o).digital} onPin={p => setDraft(o.id, "pin", p)} onDigital={d => setDraft(o.id, "digital", d)} />
+              </div>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "6px" }}>{caps.del && <Btn v="ghost" sz="sm" onClick={() => doGhDelete(o)} style={{ color: T.danger, marginRight: "auto" }}><Trash2 size={14} />Delete</Btn>}<Btn v="secondary" sz="sm" onClick={() => openGhEdit(o)}><Pencil size={14} />Full edit</Btn><Btn sz="sm" onClick={() => doGhReReview(o)}>Save &amp; send to review</Btn></div>
           </Card>
@@ -3453,7 +3545,15 @@ export default function InfinistoresCRM() {
             </select></div>
           <div style={{ marginBottom: "10px" }}>
             <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: T.textMuted, marginBottom: "4px", textTransform: "uppercase" }}>Delivery location (landmark)</label>
-            <AddressAutocomplete value={editGhOrder.vdl.gh_location || ""} onChange={v => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_location: v } }))} placeholder="Start typing a Ghana place…" style={{ width: "100%", padding: "10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", background: T.surfaceAlt, boxSizing: "border-box" }} />
+            <AddressAutocomplete value={editGhOrder.vdl.gh_location || ""} onChange={v => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_location: v } }))}
+              onPlace={pl => setEditGhOrder(p => { const cur = savedGhPin(p.vdl); return cur && cur.source !== "search" ? p : { ...p, vdl: { ...p.vdl, gh_lat: round6(pl.lat), gh_lng: round6(pl.lng), gh_pin_source: "search", gh_pin_accuracy_m: null } }; })}
+              placeholder="Start typing a Ghana place…" style={{ width: "100%", padding: "10px", border: `1.5px solid ${T.border}`, borderRadius: T.rs, fontSize: "13px", background: T.surfaceAlt, boxSizing: "border-box" }} />
+          </div>
+          <div style={{ gridColumn: "1/-1", marginBottom: "10px" }}>
+            <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: T.textMuted, marginBottom: "4px", textTransform: "uppercase" }}>Exact location (VDL needs a pin or digital address)</label>
+            <GhLocationField pin={savedGhPin(editGhOrder.vdl)} digital={editGhOrder.vdl.gh_digital_address || ""}
+              onPin={pin => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_lat: pin?.lat ?? null, gh_lng: pin?.lng ?? null, gh_pin_source: pin?.source ?? null, gh_pin_accuracy_m: pin?.acc ?? null } }))}
+              onDigital={d => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_digital_address: d || null } }))} />
           </div>
           <Inp label="Quantity" type="number" value={editGhOrder.vdl.gh_quantity ?? ""} onChange={e => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_quantity: e.target.value } }))} />
           <Inp label="Expected total (GH₵)" type="number" value={editGhOrder.vdl.gh_expected_total ?? ""} onChange={e => setEditGhOrder(p => ({ ...p, vdl: { ...p.vdl, gh_expected_total: e.target.value } }))} />
