@@ -83,7 +83,7 @@ function readPin(body: Record<string, unknown>): { lat: number; lng: number; acc
 }
 // GhanaPostGPS digital address → "GA-123-4567", or null if it isn't one.
 function digitalAddress(raw: string): string | null {
-  const m = raw.toUpperCase().replace(/\s+/g, "").match(/^([A-Z]{2})-?(\d{3,4})-?(\d{4})$/);
+  const m = raw.toUpperCase().replace(/[\s-]+/g, "").match(/^([A-Z]{2})(\d{3,4})(\d{4})$/);
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
 

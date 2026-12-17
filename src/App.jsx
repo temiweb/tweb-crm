@@ -599,7 +599,7 @@ const round6 = n => Math.round(n * 1e6) / 1e6;
 function parseGhLocation(raw) {
   const t = String(raw || "").trim();
   if (!t) return null;
-  const da = t.toUpperCase().replace(/\s+/g, "").match(/^([A-Z]{2})-?(\d{3,4})-?(\d{4})$/);
+  const da = t.toUpperCase().replace(/[\s-]+/g, "").match(/^([A-Z]{2})(\d{3,4})(\d{4})$/);
   if (da) return { digital: `${da[1]}-${da[2]}-${da[3]}` };
   if (/maps\.app\.goo\.gl|goo\.gl\/maps/i.test(t)) return { error: "Short Google links can't be read here. Open the link, then copy the long address from the browser bar, or the coordinates." };
   let s = t; try { s = decodeURIComponent(t); } catch { /* keep as typed */ }
