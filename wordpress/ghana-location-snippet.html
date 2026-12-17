@@ -15,9 +15,9 @@
   The location is sent as "latitude,longitude,accuracy-in-metres".
 -->
 <div class="inf-geo-box" style="display:none">
-  <div class="inf-geo-title">📍 Get your order faster</div>
-  <div class="inf-geo-text">Are you at the place we should deliver to? Tap below so our rider finds you on the first attempt.</div>
-  <button type="button" class="inf-geo-btn">📍 Use my current location</button>
+  <div class="inf-geo-title">🚚 Get your order faster: share your location</div>
+  <div class="inf-geo-text">Orders with a location go out first, and the rider comes straight to you. No calls asking for directions.<br><b>Only tap if you're at the delivery address now.</b> Not there? Skip this and describe the place well above.</div>
+  <button type="button" class="inf-geo-btn">📍 Send my location to the rider</button>
   <div class="inf-geo-status" aria-live="polite"></div>
 </div>
 <style>
@@ -72,7 +72,7 @@
         var la = p.coords.latitude, lo = p.coords.longitude, acc = Math.round(p.coords.accuracy || 0);
         if (!inGhana(la, lo)) { say("That location isn't in Ghana. Please type your digital address or a nearby landmark."); return; }
         if (input) { input.value = la.toFixed(6) + "," + lo.toFixed(6) + "," + acc; input.dispatchEvent(new Event("change", { bubbles: true })); }
-        say("✓ Location saved" + (acc > 150 ? " (approximate, please add a landmark in your address)" : "") + ". Thank you!", true);
+        say("✓ Location sent. The rider will come straight to you" + (acc > 150 ? " (it's approximate, so please add a landmark in your address)" : "") + ".", true);
         btn.textContent = "📍 Update my location";
       }, function (e) {
         btn.disabled = false;
